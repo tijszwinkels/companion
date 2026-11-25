@@ -68,7 +68,9 @@ async function sentenceWav(path: string): Promise<void> {
 
 test(
   'without a desktop: pair, type a conversation, follow up, Stop, close and reopen',
-  { skip },
+  // The bound turns a stuck step into a failure; the machine's cleanup then
+  // stops every child.
+  { skip, timeout: 180_000 },
   async (context) => {
     const machine = await headlessMachine(context);
     const companion = await startHeadlessCompanion(context, machine, {

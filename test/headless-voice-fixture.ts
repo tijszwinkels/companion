@@ -114,6 +114,12 @@ class BrowserMicrophone {
         this.halt();
       }
     });
+    // A closed connection ends the stream too, also when the gateway goes
+    // away before it could pass on the end. Otherwise the timer would keep
+    // the test process alive after the test.
+    tab.socket.on('close', () => {
+      this.halt();
+    });
   }
 
   /** `audio-start`; the reply as the gateway gave it. */
@@ -152,7 +158,8 @@ class BrowserMicrophone {
     await remote(this.tab, { action: 'audio-stop' });
   }
 
-  private halt(): void {
+  /** Stop sending; idempotent. */
+  halt(): void {
     clearInterval(this.timer);
     this.timer = undefined;
   }
@@ -186,6 +193,9 @@ export async function headlessVoiceWorld(context: Context, options: { intentMode
   await otherTab.engine('state');
 
   const microphone = new BrowserMicrophone(listeningTab);
+  context.after(async () => {
+    microphone.halt();
+  });
 
   // The latest state of every conversation, from the other tab's events.
   // An event carries the messages that changed, so every message each

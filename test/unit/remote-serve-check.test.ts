@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
@@ -118,9 +118,36 @@ async function waitUntil(condition: () => Promise<boolean>, milliseconds = 5000)
  * (and fails when there is none), counting its calls. Status updates are
  * atomic renames so a check never reads a half-written file.
  */
+/**
+ * Gateways started by these tests (`serveChild`) that have not exited yet.
+ * The fake's cleanup ends them before removing the directory that holds
+ * their socket: hooks run in registration order, and a failing hook skips
+ * the later ones, so their own kill hooks cannot be relied on for that.
+ */
+const servers = new Set<ChildProcess>();
+
+function serveChild(...args: Parameters<typeof spawn>): ChildProcess {
+  const child = spawn(...args);
+  servers.add(child);
+  child.once('exit', () => servers.delete(child));
+  return child;
+}
+
 async function fakeTailscale(context: { after(callback: () => Promise<void>): void }) {
   const directory = await mkdtemp(join(tmpdir(), 'companion-serve-check-'));
-  context.after(() => rm(directory, { recursive: true, force: true }));
+  context.after(async () => {
+    try {
+      await Promise.all(
+        [...servers].map(async (child) => {
+          const exited = once(child, 'exit');
+          child.kill('SIGKILL');
+          await exited;
+        }),
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 
   const binDirectory = join(directory, 'bin');
   await mkdir(binDirectory);
@@ -386,7 +413,7 @@ test('serve refuses to start unless Tailscale Serve matches, and stops cleanly',
   };
   await fake.setStatus(matching);
 
-  const child = spawn(process.execPath, ['--import', 'tsx', 'src/remote/cli.ts', ...args], {
+  const child = serveChild(process.execPath, ['--import', 'tsx', 'src/remote/cli.ts', ...args], {
     env: { ...process.env, PATH: fake.binDirectory + delimiter + process.env.PATH },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
@@ -417,7 +444,7 @@ test('serve warns when the login check or Serve check gives less protection', as
 
   /** Start the CLI, wait until it serves, stop it, and return its stderr. */
   async function serveOnce(args: string[]): Promise<string> {
-    const child = spawn(process.execPath, ['--import', 'tsx', 'src/remote/cli.ts', ...args], {
+    const child = serveChild(process.execPath, ['--import', 'tsx', 'src/remote/cli.ts', ...args], {
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     context.after(async () => {
@@ -467,7 +494,7 @@ test('a runtime Serve mismatch stops serving with exit 1 despite open connection
   matching.Web = { [`${hostname}:443`]: { Handlers: { '/': { Proxy: `unix:${socket}` } } } };
   await fake.setStatus(matching);
 
-  const child = spawn(
+  const child = serveChild(
     process.execPath,
     [
       '--import',
