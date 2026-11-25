@@ -209,7 +209,15 @@ export async function headlessMachine(context: Context, options: { llmBaseUrl?: 
       }
       await stopChildren();
     } finally {
-      await rm(directory, { recursive: true, force: true });
+      // Both failures are reported when the removal fails too.
+      try {
+        await rm(directory, { recursive: true, force: true });
+      } catch (error) {
+        if (disposeError === undefined) {
+          throw error;
+        }
+        throw new AggregateError([disposeError, error], 'Machine cleanup failed');
+      }
     }
     if (disposeError !== undefined) {
       throw disposeError;

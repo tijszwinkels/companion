@@ -83,9 +83,15 @@ test(
       '--use-fake-device-for-media-stream',
       `--use-file-for-fake-audio-capture=${wav}`,
     ]);
-    await browser.start();
-    // Closed by the machine's cleanup, before its children and directory.
-    machine.beforeRemoval(() => browser.close());
+    // Closed by the machine's cleanup, before its children and directory;
+    // registered before startup, and cleanup lets startup finish first, so
+    // a Chromium that a timed-out start spawns late is still closed.
+    const starting = browser.start();
+    machine.beforeRemoval(async () => {
+      await starting.catch(() => {});
+      await browser.close();
+    });
+    await starting;
 
     // Pair through the page with a code from `companion-remote pair`.
     const { page, sockets, browserContextId } = await desktopPage(browser, 1280, 800);

@@ -140,7 +140,9 @@ export class TestBrowser {
   }
 
   async close(): Promise<void> {
-    if (this.child?.pid && this.child.exitCode === null) {
+    // A Chromium ended by a signal has `signalCode` set and `exitCode` null;
+    // waiting for its 'exit' again would never end.
+    if (this.child?.pid && this.child.exitCode === null && this.child.signalCode === null) {
       const exited = new Promise((resolve) => this.child!.once('exit', resolve));
       try {
         process.kill(-this.child.pid, 'SIGKILL');
