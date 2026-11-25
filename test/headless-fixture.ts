@@ -57,16 +57,37 @@ const running = new Set<Child>();
 /** How long a child may take to end after SIGINT before it is killed. */
 const exitBoundMs = 15_000;
 
-process.once('exit', () => {
+/**
+ * Machines being cleaned up, by HOME: no new child may start for them, also
+ * not from a test body that resumes after its timeout (see headlessMachine).
+ */
+const closedHomes = new Set<string>();
+
+function killAll(): void {
   for (const child of running) {
     killGroup(child, 'SIGKILL');
   }
-});
+}
+
+process.once('exit', killAll);
+
+// Children have groups of their own, so Ctrl+C (or a SIGTERM) to the test
+// run does not reach them: end them here, then end this process with the
+// same signal, as without these handlers.
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, () => {
+    killAll();
+    process.kill(process.pid, signal);
+  });
+}
 
 /**
- * Signal a child's whole process group: the child and what it started (the
- * listener's recognition worker and agent processes). Each child is started
- * as the leader of its own group (`detached`), so this reaches nothing else.
+ * Signal a child's whole process group: the child and what it started in
+ * that group (for the listener: its recognition worker). Each child is
+ * started as the leader of its own group (`detached`), so this reaches
+ * nothing else. A process that makes a group of its own (Claude Code does)
+ * is not reached; the fixtures' agent and recogniser end on stdin EOF when
+ * the listener goes.
  */
 function killGroup(child: Child, signal: NodeJS.Signals): void {
   const pid = child.process.pid;
@@ -81,6 +102,9 @@ function killGroup(child: Child, signal: NodeJS.Signals): void {
 }
 
 export function startChild(command: string, args: string[], env: NodeJS.ProcessEnv): Child {
+  if (env.HOME !== undefined && closedHomes.has(env.HOME)) {
+    throw Error('This test machine is being cleaned up; no new process may start');
+  }
   // A group of its own (see killGroup); its output is still read here.
   const child = spawn(command, args, {
     cwd: root,
@@ -161,20 +185,37 @@ export async function stopChildren(): Promise<void> {
  */
 export async function headlessMachine(context: Context, options: { llmBaseUrl?: string } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'companion-headless-'));
-  // One cleanup, in this order: every child first (they write into this
-  // directory until they have ended), then the directory. Hooks run in the
-  // order they were registered and a failing hook skips the later ones, so
-  // stopping the children must not depend on a hook registered after this
-  // one. Runs also after a failed assertion or a test's timeout.
+  // One cleanup, in this order: no new child may start for this machine;
+  // what the test registered with `beforeRemoval` (a browser) is closed;
+  // every child is stopped (they write into this directory until they have
+  // ended); then the directory is removed. Hooks run in the order they were
+  // registered and a failing hook skips the later ones, so none of this may
+  // depend on a hook registered after this one. Runs also after a failed
+  // assertion or a test's timeout.
+  const home = join(directory, 'home');
+  const beforeRemoval: (() => Promise<unknown>)[] = [];
   context.after(async () => {
+    closedHomes.add(home);
+    let disposeError: unknown;
     try {
+      // A failure here must not keep the children running: it is reported
+      // once they are stopped and the directory is removed.
+      for (const dispose of beforeRemoval) {
+        try {
+          await dispose();
+        } catch (error) {
+          disposeError ??= error;
+        }
+      }
       await stopChildren();
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+    if (disposeError !== undefined) {
+      throw disposeError;
+    }
   });
 
-  const home = join(directory, 'home');
   const runtime = join(directory, 'runtime');
   const binaries = join(directory, 'bin');
   const agents = join(home, 'companion', 'agents');
@@ -228,6 +269,13 @@ export async function headlessMachine(context: Context, options: { llmBaseUrl?: 
     config,
     controlSocket: join(runtime, 'companion', 'control.sock'),
     remoteState: join(home, 'companion', 'remote'),
+    /**
+     * Close `dispose` (for example a browser) in the machine's cleanup,
+     * before its children are stopped and its directory is removed.
+     */
+    beforeRemoval(dispose: () => Promise<unknown>): void {
+      beforeRemoval.push(dispose);
+    },
     /** The phrase the test recogniser answers for the next sound it is given. */
     async nextPhrase(text: string): Promise<void> {
       await writeFile(join(speech, 'next.txt'), text);

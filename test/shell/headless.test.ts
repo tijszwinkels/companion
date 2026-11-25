@@ -84,7 +84,8 @@ test(
       `--use-file-for-fake-audio-capture=${wav}`,
     ]);
     await browser.start();
-    context.after(() => browser.close());
+    // Closed by the machine's cleanup, before its children and directory.
+    machine.beforeRemoval(() => browser.close());
 
     // Pair through the page with a code from `companion-remote pair`.
     const { page, sockets, browserContextId } = await desktopPage(browser, 1280, 800);

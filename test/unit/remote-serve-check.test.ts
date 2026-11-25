@@ -129,7 +129,8 @@ const servers = new Set<ChildProcess>();
 function serveChild(...args: Parameters<typeof spawn>): ChildProcess {
   const child = spawn(...args);
   servers.add(child);
-  child.once('exit', () => servers.delete(child));
+  // 'close' comes after 'exit', and also after a failed spawn ('error').
+  child.once('close', () => servers.delete(child));
   return child;
 }
 
@@ -139,9 +140,13 @@ async function fakeTailscale(context: { after(callback: () => Promise<void>): vo
     try {
       await Promise.all(
         [...servers].map(async (child) => {
-          const exited = once(child, 'exit');
+          // Not started (a failed spawn) or already ended: nothing to wait for.
+          if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+            return;
+          }
+          const closed = once(child, 'close');
           child.kill('SIGKILL');
-          await exited;
+          await closed;
         }),
       );
     } finally {
