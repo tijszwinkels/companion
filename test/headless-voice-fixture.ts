@@ -29,7 +29,12 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 
 import { waitFor } from './desktop-fixture.ts';
-import { headlessMachine, root, startHeadlessCompanion } from './headless-fixture.ts';
+import {
+  headlessMachine,
+  root,
+  startHeadlessCompanion,
+  type HeadlessMachine,
+} from './headless-fixture.ts';
 import { connectPhone, type PhoneClient } from './remote-fixture.ts';
 
 type Context = { after(callback: () => Promise<unknown>): void };
@@ -158,12 +163,24 @@ class BrowserMicrophone {
   }
 }
 
-/** The world of one table: listener, gateway, one device with two tabs, X and Y. */
-export async function headlessVoiceWorld(context: Context, options: { intentModel: boolean }) {
+/**
+ * The world of one table: listener, gateway, one device with two tabs, X and Y.
+ * `linkedDesktop` starts the listener with `--linked-desktop HOST`, after
+ * `prepare` has set up the machine for it (test/linked-desktop-rig.ts).
+ */
+export async function headlessVoiceWorld(
+  context: Context,
+  options: {
+    intentModel: boolean;
+    linkedDesktop?: { host: string; prepare(machine: HeadlessMachine): Promise<void> };
+  },
+) {
   const model = options.intentModel ? await syntheticIntentModel(context) : undefined;
   const machine = await headlessMachine(context, { llmBaseUrl: model?.baseUrl });
+  await options.linkedDesktop?.prepare(machine);
   const companion = await startHeadlessCompanion(context, machine, {
     intentModel: options.intentModel,
+    linkedDesktop: options.linkedDesktop?.host,
   });
   const clip = await spokenClip();
 

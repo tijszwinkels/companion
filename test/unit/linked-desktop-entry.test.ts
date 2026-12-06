@@ -1,0 +1,436 @@
+// The device's entry script (integrations/linked-desktop/companion-link-entry)
+// on its own: which requests it accepts and how it runs them, what it
+// refuses, hostile requests and standard input, missing session variables,
+// and typing that is stopped when the server goes away.
+//
+// The script runs as sshd would run it (the request in SSH_ORIGINAL_COMMAND)
+// against the stand-in device (test/linked-desktop-rig.ts); the last cases go
+// through a real sshd with the forced command, as on a device.
+
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:net';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+
+import { eventually, linkedRig, standInDevice, type StandInDevice } from '../linked-desktop-rig.ts';
+
+const refused = 64;
+const noSession = 69;
+const stopped = 75;
+
+/** The text-typing input: the byte count on its own line, then the bytes. */
+function typingInput(text: string | Buffer): Buffer {
+  const bytes = typeof text === 'string' ? Buffer.from(text, 'utf8') : text;
+  return Buffer.concat([Buffer.from(`${bytes.length}\n`), bytes]);
+}
+
+/**
+ * Type `text` as the listener does: the input stays open until the device
+ * answers. (An input that ends early stops typing; see below.)
+ */
+function typeText(device: StandInDevice, text: string | Buffer) {
+  return device.runEntry('type', typingInput(text), {}, { keepOpen: true }).finished;
+}
+
+/** The calls of desktop programs (systemctl only supplies session variables). */
+async function desktopCalls(device: StandInDevice) {
+  return (await device.calls()).filter((call) => call.program !== 'systemctl');
+}
+
+/** A Unix socket at `path`, closed after the test. */
+async function socketAt(context: TestContext, path: string): Promise<void> {
+  const server: Server = createServer();
+  await new Promise<void>((resolve) => server.listen(path, () => resolve()));
+  context.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+}
+
+test('accepted requests run exactly their program, with the session variables', async (context) => {
+  const device = await standInDevice(context);
+
+  const active = await device.runEntry('activewindow').finished;
+  assert.equal(active.status, 0, active.stderr);
+  assert.equal(JSON.parse(active.stdout.toString()).class, 'stand-in-editor');
+
+  const monitors = await device.runEntry('monitors').finished;
+  assert.equal(monitors.status, 0, monitors.stderr);
+  assert.equal(JSON.parse(monitors.stdout.toString())[0].width, 1920);
+
+  const shot = await device.runEntry('screenshot', '0.5 -10 20 640 480\n').finished;
+  assert.equal(shot.status, 0, shot.stderr);
+  assert.deepEqual([...shot.stdout.subarray(1, 4)], [...Buffer.from('PNG')]);
+  assert.equal(shot.stdout.readUInt32BE(16), 320);
+
+  const typed = await typeText(device, 'Hello, wörld 👋');
+  assert.equal(typed.status, 0, typed.stderr);
+
+  const enter = await device.runEntry('key-return').finished;
+  assert.equal(enter.status, 0, enter.stderr);
+
+  const calls = await device.calls();
+  const desktopCalls = calls.filter((call) => call.program !== 'systemctl');
+  assert.deepEqual(
+    desktopCalls.map((call) => [call.program, call.args]),
+    [
+      ['hyprctl', ['-j', 'activewindow']],
+      ['hyprctl', ['-j', 'monitors']],
+      ['grim', ['-t', 'png', '-s', '0.5', '-g', '-10,20 640x480', '-']],
+      ['wtype', ['-d', '1', '--', 'Hello, wörld 👋']],
+      ['wtype', ['-k', 'Return']],
+    ],
+  );
+  assert.equal(await device.typed(), 'Hello, wörld 👋⏎');
+
+  for (const call of desktopCalls) {
+    // Nothing reaches a program on its standard input.
+    assert.equal(call.inputIsNull, true, call.program);
+    assert.deepEqual(call.environment, {
+      WAYLAND_DISPLAY: 'wayland-1',
+      HYPRLAND_INSTANCE_SIGNATURE: 'stand-in-signature',
+      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+      XDG_RUNTIME_DIR: device.runtime,
+    });
+  }
+});
+
+test('hold answers ready, needs no session and ends with its input', async (context) => {
+  const device = await standInDevice(context);
+  await device.control({ environment: [] });
+
+  const hold = device.runEntry('hold', '', {});
+  // runEntry ends the input at once: hold answers and ends.
+  const result = await hold.finished;
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.toString(), 'companion-link ready\n');
+  assert.deepEqual(await device.calls(), []);
+});
+
+test('unknown and malformed requests are refused before any program runs', async (context) => {
+  const device = await standInDevice(context);
+  const marker = join(device.directory, 'pwned');
+
+  const requests = [
+    undefined,
+    '',
+    'ls',
+    'sh',
+    'bash -i',
+    'activewindow ',
+    ' activewindow',
+    'ACTIVEWINDOW',
+    'activewindow;id',
+    `activewindow; touch ${marker}`,
+    `activewindow && touch ${marker}`,
+    `$(touch ${marker})`,
+    `\`touch ${marker}\``,
+    'activewindow\nmonitors',
+    'type\n',
+    'hyprctl -j activewindow',
+    'hyprctl',
+    'grim -',
+    'wtype -- hello',
+    'screenshot 1 0 0 10 10',
+    'hold\t',
+    '*',
+    '-c',
+    'scp -t /tmp',
+    'internal-sftp',
+  ];
+
+  for (const request of requests) {
+    const result = await device.runEntry(request).finished;
+    assert.equal(result.status, refused, JSON.stringify(request));
+    assert.match(result.stderr, /companion-link: refused: unknown request/);
+    assert.equal(result.stdout.length, 0);
+  }
+
+  assert.equal(existsSync(marker), false);
+  assert.deepEqual(await device.calls(), []);
+});
+
+test('screenshot values are checked; anything else is refused', async (context) => {
+  const device = await standInDevice(context);
+  const marker = join(device.directory, 'pwned');
+
+  const inputs = [
+    '',
+    '\n',
+    '1 0 0 10\n',
+    '1 0 0 10 10 10\n',
+    '2 0 0 10 10\n',
+    '1.5 0 0 10 10\n',
+    '-1 0 0 10 10\n',
+    '1e0 0 0 10 10\n',
+    '0.5e1 0 0 10 10\n',
+    'NaN 0 0 10 10\n',
+    '1 0 0 -10 10\n',
+    '1 0 0 1234567 10\n',
+    '1 0x10 0 10 10\n',
+    '1 0 0 10 10; id\n',
+    `1 $(touch ${marker}) 0 10 10\n`,
+    `1 0 0 10 \`touch ${marker}\`\n`,
+    '1  0 0 10 10\n',
+    ' 1 0 0 10 10\n',
+    '1\t0\t0\t10\t10\n',
+    '1 0 0 10 10\r\n',
+    '1,0,0,10,10\n',
+    '1 0 0 10x10\n',
+  ];
+
+  for (const input of inputs) {
+    const result = await device.runEntry('screenshot', input).finished;
+    assert.equal(result.status, refused, JSON.stringify(input));
+    assert.match(result.stderr, /refused: (no|invalid) screenshot rectangle/);
+  }
+
+  assert.equal(existsSync(marker), false);
+  assert.deepEqual(await desktopCalls(device), [], 'grim never ran');
+});
+
+test('typed text reaches wtype as one literal argument, whatever it holds', async (context) => {
+  const device = await standInDevice(context);
+  const marker = join(device.directory, 'pwned');
+
+  const hostile = [
+    `$(touch ${marker})`,
+    `\`touch ${marker}\``,
+    `'; touch ${marker}; echo '`,
+    `"; touch ${marker}; echo "`,
+    `\\"; touch ${marker} #`,
+    `| touch ${marker}`,
+    `&& touch ${marker}`,
+    `> ${marker}`,
+    '-- --help',
+    '-d 1000',
+    '-k Return',
+    '*',
+    '~',
+    '$HOME ${PATH} $0 $1 $@',
+    '!! !$ ^foo^bar',
+    'It\'s a "quoted" test',
+    ' leading and trailing spaces ',
+    '',
+    'ünïcödé — 中文 — 👋🏽',
+    'x'.repeat(65_536),
+  ];
+
+  for (const text of hostile) {
+    const before = (await device.calls()).length;
+    const result = await typeText(device, text);
+    assert.equal(result.status, 0, `${JSON.stringify(text.slice(0, 40))}: ${result.stderr}`);
+    const call = (await device.calls()).slice(before).find((entry) => entry.program === 'wtype');
+    assert.deepEqual(call?.args, ['-d', '1', '--', text]);
+  }
+
+  assert.equal(existsSync(marker), false);
+  assert.equal(await device.typed(), hostile.join(''));
+});
+
+test('typing input that breaks the rule is refused before wtype runs', async (context) => {
+  const device = await standInDevice(context);
+
+  const cases: [string, Buffer | string][] = [
+    ['no length', ''],
+    ['an empty length', '\nhello'],
+    ['a length that is not a number', 'abc\nhello'],
+    ['a negative length', '-5\nhello'],
+    ['a length with leading zeros', '005\nhello'],
+    ['a length in exponent form', '5e0\nhello'],
+    ['a length with spaces', ' 5\nhello'],
+    ['a length above the limit', `65537\n${'x'.repeat(65_537)}`],
+    ['a huge length', '99999999999\nhello'],
+    ['text shorter than announced', '10\nhello'],
+    ['a NUL byte', Buffer.concat([Buffer.from('5\nab'), Buffer.from([0]), Buffer.from('cd')])],
+    ['a newline', '5\nab\ncd'],
+    ['a carriage return', '5\nab\rcd'],
+    ['a tab', '5\nab\tcd'],
+    ['an escape', '5\nab\u001bc'],
+    ['a DEL', '5\nab\u007fcd'],
+  ];
+
+  for (const [name, input] of cases) {
+    const result = await device.runEntry('type', input).finished;
+    assert.equal(result.status, refused, `${name}: ${result.stderr}`);
+    assert.match(result.stderr, /companion-link: refused:/, name);
+  }
+
+  assert.deepEqual(await desktopCalls(device), [], 'wtype never ran');
+  assert.equal(await device.typed(), '');
+});
+
+test('typing stops when the input ends before typing does', async (context) => {
+  const device = await standInDevice(context);
+  await device.control({ typeDelayMs: 40 });
+  const text = 'abcdefghijklmnopqrstuvwxyz'.repeat(4);
+
+  // The listener keeps the input open while typing runs, then goes away
+  // (it gave up, or the link dropped): the input ends.
+  const typing = device.runEntry('type', typingInput(text), {}, { keepOpen: true });
+  await eventually(async () => (await device.typed()).length > 3, 20_000, 'some typing');
+  typing.child.stdin!.end();
+  const result = await typing.finished;
+
+  assert.equal(result.status, stopped, result.stderr);
+  assert.match(result.stderr, /typing stopped: the server went away/);
+  assert.deepEqual(await device.programsRunning(), [], 'wtype has ended');
+
+  const typed = await device.typed();
+  assert.ok(typed.length > 3 && typed.length < text.length, typed);
+  assert.ok(text.startsWith(typed), 'what was typed is the start of the text');
+
+  // Input that ends right after the text: typing is stopped at once.
+  const before = typed.length;
+  const ended = await device.runEntry('type', typingInput(text)).finished;
+  assert.equal(ended.status, stopped, ended.stderr);
+  assert.deepEqual(await device.programsRunning(), []);
+  assert.ok((await device.typed()).length - before < text.length);
+
+  // A byte after the text counts as the end: typing stops too.
+  const extra = device.runEntry(
+    'type',
+    Buffer.concat([typingInput(text), Buffer.from('!')]),
+    {},
+    { keepOpen: true },
+  );
+  const extraResult = await extra.finished;
+  assert.equal(extraResult.status, stopped, extraResult.stderr);
+  assert.deepEqual(await device.programsRunning(), []);
+});
+
+test('typing finishes and answers while the input stays open', async (context) => {
+  const device = await standInDevice(context);
+  await device.control({ typeDelayMs: 5 });
+
+  const result = await typeText(device, 'complete text');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(await device.typed(), 'complete text');
+  assert.deepEqual(await device.programsRunning(), []);
+});
+
+test('a program failure is passed on; 255 becomes 1', async (context) => {
+  const device = await standInDevice(context);
+
+  await device.control({ fail: { hyprctl: 'no compositor' } });
+  const failed = await device.runEntry('activewindow').finished;
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /hyprctl: no compositor/);
+
+  await device.control({ fail: { wtype: 'odd failure' }, status: { wtype: 255 } });
+  const typed = await typeText(device, 'x');
+  assert.equal(typed.status, 1, 'ssh reserves 255 for its own failures');
+  const enter = await device.runEntry('key-return').finished;
+  assert.equal(enter.status, 1);
+});
+
+test('session variables: from systemd, checked, or found by the sockets', async (context) => {
+  const device = await standInDevice(context);
+  const activeWindow = async (environment: NodeJS.ProcessEnv = {}) =>
+    device.runEntry('activewindow', '', environment).finished;
+  const lastEnvironment = async () => (await device.calls()).at(-1)?.environment;
+
+  // Missing: systemd has none and there are no sockets.
+  await device.control({ environment: [] });
+  let result = await activeWindow();
+  assert.equal(result.status, noSession);
+  assert.match(result.stderr, /no graphical session: WAYLAND_DISPLAY not found/);
+
+  // Values from the caller's environment are not trusted.
+  result = await activeWindow({
+    WAYLAND_DISPLAY: 'wayland-9',
+    HYPRLAND_INSTANCE_SIGNATURE: 'inherited',
+  });
+  assert.equal(result.status, noSession);
+
+  // Values with anything but plain characters are ignored.
+  await device.control({
+    environment: [
+      'WAYLAND_DISPLAY=$(touch /tmp/never)',
+      "HYPRLAND_INSTANCE_SIGNATURE=$'quoted'",
+      'DBUS_SESSION_BUS_ADDRESS=unix:path=/x;id',
+      'PATH=/evil',
+      'LD_PRELOAD=/evil.so',
+    ],
+  });
+  result = await activeWindow();
+  assert.equal(result.status, noSession);
+
+  // Only one variable from systemd: the other is still missing.
+  await device.control({ environment: ['WAYLAND_DISPLAY=wayland-1'] });
+  result = await activeWindow();
+  assert.equal(result.status, noSession);
+  assert.match(result.stderr, /HYPRLAND_INSTANCE_SIGNATURE not found/);
+
+  // Found by the sockets when there is exactly one of each.
+  await device.control({ environment: [] });
+  await socketAt(context, join(device.runtime, 'wayland-1'));
+  await mkdir(join(device.runtime, 'hypr', 'abc123_1700000000_42'), { recursive: true });
+  await socketAt(context, join(device.runtime, 'hypr', 'abc123_1700000000_42', '.socket.sock'));
+  await socketAt(context, join(device.runtime, 'bus'));
+  result = await activeWindow();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(await lastEnvironment(), {
+    WAYLAND_DISPLAY: 'wayland-1',
+    HYPRLAND_INSTANCE_SIGNATURE: 'abc123_1700000000_42',
+    DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(device.runtime, 'bus')}`,
+    XDG_RUNTIME_DIR: device.runtime,
+  });
+
+  // Two Wayland sockets: no guess.
+  await socketAt(context, join(device.runtime, 'wayland-2'));
+  result = await activeWindow();
+  assert.equal(result.status, noSession);
+  assert.match(result.stderr, /WAYLAND_DISPLAY not found/);
+
+  // A wayland-* file that is not a socket does not count either.
+  await writeFile(join(device.runtime, 'wayland-3'), '');
+  result = await activeWindow();
+  assert.equal(result.status, noSession);
+});
+
+test('through a real sshd: the forced command, and nothing else, runs', async (context) => {
+  const rig = await linkedRig(context);
+  const marker = join(rig.directory, 'pwned');
+
+  const ready = await rig.sshRequest('hold').finished;
+  assert.equal(ready.status, 0, ready.stderr);
+  assert.equal(ready.stdout.toString(), 'companion-link ready\n');
+
+  const active = await rig.sshRequest('activewindow').finished;
+  assert.equal(active.status, 0, active.stderr);
+  assert.equal(JSON.parse(active.stdout.toString()).title, 'Stand-in window');
+
+  // A shell command line, as an attacker with the key would send it: SSH
+  // joins it into one string, the forced command refuses the whole string.
+  const shell = await rig.sshRequest(`id; touch ${marker}`).finished;
+  assert.equal(shell.status, refused);
+  const split = await rig.sshRequest(`activewindow $(touch ${marker})`).finished;
+  assert.equal(split.status, refused);
+
+  const typed = await rig.sshRequest('type', typingInput(`$(touch ${marker})`), true).finished;
+  assert.equal(typed.status, 0, typed.stderr);
+  assert.equal(await rig.typed(), `$(touch ${marker})`);
+  assert.equal(existsSync(marker), false);
+
+  // `restrict`: no terminal, no forwarding.
+  const { spawn } = await import('node:child_process');
+  const { collect } = await import('../linked-desktop-rig.ts');
+  const forward = spawn(
+    rig.ssh,
+    [
+      '-T',
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'ExitOnForwardFailure=yes',
+      '-L',
+      '127.0.0.1:0:127.0.0.1:22',
+      '--',
+      'companion-device-test',
+      'activewindow',
+    ],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  const forwarded = await collect(forward, '').finished;
+  assert.notEqual(forwarded.status, 0, 'a forwarding request fails the connection');
+});
