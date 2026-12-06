@@ -375,6 +375,81 @@ test('every program on the device has a time limit', async (context) => {
   assert.equal(await device.typed(), '');
 });
 
+test('a keyboard request whose input already ended starts nothing', async (context) => {
+  const device = await standInDevice(context);
+
+  // The listener cancelled while the device was checking the window: the
+  // input has ended before the keyboard program would start.
+  await device.control({ slowMs: { hyprctl: 300 } });
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const enter = await device.runEntry('key-return', windowLine).finished;
+    assert.equal(enter.status, stopped, enter.stderr);
+    const typed = await device.runEntry('type', typingInput('never')).finished;
+    assert.equal(typed.status, stopped, typed.stderr);
+  }
+  assert.deepEqual(
+    (await desktopCalls(device)).filter((call) => call.program === 'wtype'),
+    [],
+  );
+  assert.equal(await device.typed(), '');
+});
+
+test('a NUL byte in a header line is refused, not dropped', async (context) => {
+  const device = await standInDevice(context);
+  const nul = Buffer.from([0]);
+
+  const window = await device.runEntry(
+    'key-return',
+    Buffer.concat([Buffer.from('0x5a5a'), nul, Buffer.from('5a5a\n')]),
+  ).finished;
+  assert.equal(window.status, refused);
+  assert.match(window.stderr, /invalid window/);
+
+  const length = await device.runEntry(
+    'type',
+    Buffer.concat([windowLine, Buffer.from('1'), nul, Buffer.from('1\nhello world')]),
+  ).finished;
+  assert.equal(length.status, refused);
+  assert.match(length.stderr, /invalid text length/);
+
+  const rectangle = await device.runEntry(
+    'screenshot',
+    Buffer.concat([Buffer.from('1 0 0 1'), nul, Buffer.from('0 10\n')]),
+  ).finished;
+  assert.equal(rectangle.status, refused);
+  assert.deepEqual(await desktopCalls(device), []);
+});
+
+test('the display and the Hyprland instance are one session', async (context) => {
+  const device = await standInDevice(context);
+  const instance = join(device.runtime, 'hypr', 'stand-in-signature');
+  await mkdir(instance, { recursive: true });
+
+  // The instance's lock file names its display: it must agree with systemd's.
+  await writeFile(join(instance, 'hyprland.lock'), '4242\nwayland-2\n');
+  let result = await device.runEntry('activewindow').finished;
+  assert.equal(result.status, noSession, result.stderr);
+  assert.match(result.stderr, /WAYLAND_DISPLAY does not belong to the Hyprland instance/);
+
+  await writeFile(join(instance, 'hyprland.lock'), '4242\nwayland-1\n');
+  result = await device.runEntry('activewindow').finished;
+  assert.equal(result.status, 0, result.stderr);
+
+  // systemd knows only the instance: its lock file supplies the display.
+  await device.control({ environment: ['HYPRLAND_INSTANCE_SIGNATURE=stand-in-signature'] });
+  await writeFile(join(instance, 'hyprland.lock'), '4242\nwayland-7\n');
+  result = await device.runEntry('activewindow').finished;
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal((await device.calls()).at(-1)?.environment.WAYLAND_DISPLAY, 'wayland-7');
+
+  // A signature that is not a plain name is not used as a path.
+  await device.control({
+    environment: ['WAYLAND_DISPLAY=wayland-1', 'HYPRLAND_INSTANCE_SIGNATURE=../../etc'],
+  });
+  result = await device.runEntry('activewindow').finished;
+  assert.equal(result.status, noSession);
+});
+
 test('Return is stopped when the input ends before it is pressed', async (context) => {
   const device = await standInDevice(context);
   await device.control({ slowMs: { wtype: 60_000 } });
@@ -541,25 +616,42 @@ test('through a real sshd: the forced command, and nothing else, runs', async (c
   assert.equal(await rig.typed(), `$(touch ${marker})`);
   assert.equal(existsSync(marker), false);
 
-  // `restrict`: no terminal, no forwarding.
+  // `restrict`: no forwarding. A valid reverse forward that the device's
+  // sshd must refuse after authentication; ExitOnForwardFailure turns that
+  // refusal into an exit before the request runs. (Checked against the same
+  // sshd without `restrict` below, so the test cannot pass for another
+  // reason.)
   const { spawn } = await import('node:child_process');
   const { collect } = await import('../linked-desktop-rig.ts');
-  const forward = spawn(
-    rig.ssh,
-    [
-      '-T',
-      '-o',
-      'BatchMode=yes',
-      '-o',
-      'ExitOnForwardFailure=yes',
-      '-L',
-      '127.0.0.1:0:127.0.0.1:22',
-      '--',
-      'companion-device-test',
-      'activewindow',
-    ],
-    { stdio: ['pipe', 'pipe', 'pipe'] },
-  );
-  const forwarded = await collect(forward, '').finished;
-  assert.notEqual(forwarded.status, 0, 'a forwarding request fails the connection');
+  const { freePort } = await import('../remote-fixture.ts');
+  const forwardAttempt = async () => {
+    const forward = spawn(
+      rig.ssh,
+      [
+        '-T',
+        '-o',
+        'BatchMode=yes',
+        '-o',
+        'ExitOnForwardFailure=yes',
+        '-R',
+        `127.0.0.1:${await freePort()}:127.0.0.1:${rig.sshdPort}`,
+        '--',
+        'companion-device-test',
+        'activewindow',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    return collect(forward, '').finished;
+  };
+  const refusedForward = await forwardAttempt();
+  assert.equal(refusedForward.status, 255, refusedForward.stderr);
+  assert.match(refusedForward.stderr, /remote port forwarding failed/);
+
+  const { readFile, writeFile } = await import('node:fs/promises');
+  const authorizedKeys = join(rig.keys, 'authorized_keys');
+  const line = await readFile(authorizedKeys, 'utf8');
+  await writeFile(authorizedKeys, line.replace('restrict,', ''));
+  const allowedForward = await forwardAttempt();
+  assert.equal(allowedForward.status, 0, allowedForward.stderr);
+  await writeFile(authorizedKeys, line);
 });

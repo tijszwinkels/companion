@@ -70,6 +70,12 @@ function commonOptions(controlPath: string): string[] {
   ];
 }
 
+/** Where the checked Host entry leads (`checkResolvedConfiguration`). */
+export interface LinkDestination {
+  hostName: string;
+  port: string;
+}
+
 /**
  * The shared connection ("master"): it runs the device's `hold` request,
  * which answers one ready line and then waits for the end of its input. The
@@ -77,9 +83,23 @@ function commonOptions(controlPath: string): string[] {
  * the input ends, `hold` ends and this ssh process exits with it.
  * ServerAlive notices a link that went silent within about 15 seconds.
  */
-export function masterArguments(host: string, controlPath: string): string[] {
+export function masterArguments(
+  host: string,
+  controlPath: string,
+  destination: LinkDestination,
+): string[] {
   return [
     ...commonOptions(controlPath),
+    // The destination checked at start, pinned: an edit of ~/.ssh/config
+    // while the link is down cannot send a reconnect anywhere else.
+    '-o',
+    `HostName=${destination.hostName}`,
+    '-o',
+    `Port=${destination.port}`,
+    '-o',
+    'ProxyCommand=none',
+    '-o',
+    'ProxyJump=none',
     '-M',
     '-o',
     'ControlPersist=no',
@@ -130,8 +150,9 @@ const loopbackNames = new Set(['127.0.0.1', '::1', 'localhost']);
 /**
  * Check what `ssh -G HOST` printed: the entry must lead to this machine's
  * loopback (where the device's forwarded port is) and use no proxy.
+ * Returns that destination, to be pinned on every connection.
  */
-export function checkResolvedConfiguration(host: string, output: string): void {
+export function checkResolvedConfiguration(host: string, output: string): LinkDestination {
   const settings = new Map<string, string>();
   for (const line of output.split('\n')) {
     const space = line.indexOf(' ');
@@ -154,4 +175,26 @@ export function checkResolvedConfiguration(host: string, output: string): void {
       throw Error(`--linked-desktop ${host}: the Host entry must not use a proxy (${proxy})`);
     }
   }
+
+  const port = settings.get('port') ?? '';
+  if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65_535) {
+    throw Error(`--linked-desktop ${host}: the Host entry has no valid Port`);
+  }
+  return { hostName, port };
+}
+
+/**
+ * The environment of every ssh the link starts: only what ssh needs to
+ * find its configuration and keys. Nothing else of the listener's
+ * environment exists for a `SendEnv` in ~/.ssh/config to send to the device.
+ */
+export function sshEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const kept: NodeJS.ProcessEnv = {};
+  for (const name of ['HOME', 'PATH', 'USER', 'LOGNAME']) {
+    const value = environment[name];
+    if (value !== undefined) {
+      kept[name] = value;
+    }
+  }
+  return kept;
 }

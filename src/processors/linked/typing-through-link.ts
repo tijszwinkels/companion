@@ -22,6 +22,7 @@
 
 import type { Activity } from '../../core/activity.ts';
 import type { DeliveryControl } from '../../core/delivery-control.ts';
+import { DeliveryInterruptedError } from '../../core/delivery-error.ts';
 import type { Log, UserSensorFrame, UserSensorProcessor } from '../../core/frame.ts';
 import type { UserSensorRouter } from '../../core/router.ts';
 import type { DesktopLink } from '../../linked-desktop/link.ts';
@@ -58,13 +59,24 @@ export class TypingThroughLink implements UserSensorProcessor {
   }
 
   async process(frame: UserSensorFrame, signal: AbortSignal): Promise<void> {
-    await typeIntoCapturedWindow(frame, signal, {
-      log: this.log,
-      preview: false,
-      run: this.link.runFor(frame.screenshot.window.address),
-      activity: this.activity,
-      delivery: this.dependencies.delivery,
-      pressEnter: this.pressEnter,
-    });
+    try {
+      await typeIntoCapturedWindow(frame, signal, {
+        log: this.log,
+        preview: false,
+        run: this.link.runFor(frame.screenshot.window.address),
+        activity: this.activity,
+        delivery: this.dependencies.delivery,
+        pressEnter: this.pressEnter,
+      });
+    } catch (error) {
+      // An interrupted delivery is logged by the pipeline with its general
+      // message only ("some text may have been inserted"). Say what the
+      // device or the link reported, for example that another window was in
+      // front and nothing was typed.
+      if (error instanceof DeliveryInterruptedError && error.cause instanceof Error) {
+        this.log('linked', `Typing on the linked device: ${error.cause.message}`, frame.id);
+      }
+      throw error;
+    }
   }
 }

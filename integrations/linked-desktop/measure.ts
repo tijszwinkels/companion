@@ -10,7 +10,8 @@
  *
  * "Screenshot at the end of speech" is captureActiveWindow (four program
  * calls: window, monitors, grim, window again). "Typing" is typeText of a
- * short dictation (two calls: the focus check and wtype). The stand-ins are
+ * short dictation (two calls: the focus check and wtype; through the link
+ * the device checks the window once more right before typing). The stand-ins are
  * small Node programs, so their own start-up is part of both columns; the
  * difference between the columns is what the link adds. Loopback has no
  * network delay: these are lower bounds. Every real network round trip adds
@@ -70,11 +71,12 @@ async function main(): Promise<void> {
   await link.start();
   await eventually(async () => link.connected);
 
+  const address = '0x5a5a5a5a';
+
   // The same stand-ins, called directly.
   const local: Run = (file, args, signal, maxBuffer) =>
     command(join(rig.programs, file), args, signal, maxBuffer);
 
-  const address = '0x5a5a5a5a';
   const screenshot = (run: Run) => () => captureActiveWindow(new AbortController().signal, run);
   const typing = (run: Run) => () =>
     typeText('hello from the server', address, new AbortController().signal, run);
@@ -85,7 +87,7 @@ async function main(): Promise<void> {
     ['Screenshot at the end of speech (4 calls)', local, 'locally'],
     ['Screenshot at the end of speech (4 calls)', link.run, 'through the link'],
     ['Typing "hello from the server" (2 calls)', local, 'locally'],
-    ['Typing "hello from the server" (2 calls)', link.run, 'through the link'],
+    ['Typing "hello from the server" (2 calls)', link.runFor(address), 'through the link'],
     ['One program call (hyprctl -j monitors)', local, 'locally'],
     ['One program call (hyprctl -j monitors)', link.run, 'through the link'],
   ];

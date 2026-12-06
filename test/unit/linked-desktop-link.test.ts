@@ -464,12 +464,21 @@ test('a request never opens a connection of its own', async (context) => {
   // as connected: the request fails instead of connecting by itself.
   const { readdir, rm } = await import('node:fs/promises');
   const [directory] = (await readdir(runtime)).filter((name) => name.startsWith('companion-link-'));
-  await rm(join(runtime, directory, 's'));
+  for (const name of await readdir(join(runtime, directory))) {
+    await rm(join(runtime, directory, name));
+  }
   const calls = (await rig.calls()).length;
 
   const result = await timed(link.run('hyprctl', ['-j', 'monitors'], new AbortController().signal));
   assert.ok(result.error instanceof LinkUnavailableError, String(result.error));
   assert.equal((await rig.calls()).length, calls, 'the device was not reached');
+
+  // The unusable shared connection is retired; the link connects again
+  // with a fresh socket and works.
+  await notConnected(link);
+  await connected(link);
+  const again = await link.run('hyprctl', ['-j', 'monitors'], new AbortController().signal);
+  assert.equal(JSON.parse(again.toString())[0].width, 1920);
 });
 
 test('a Host entry that does not lead to loopback is refused at start', async (context) => {

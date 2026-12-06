@@ -48,6 +48,8 @@ import {
   checkResolvedConfiguration,
   masterArguments,
   requestArguments,
+  sshEnvironment,
+  type LinkDestination,
   resolveArguments,
 } from './ssh-arguments.ts';
 
@@ -96,7 +98,11 @@ export class DesktopLink extends EventEmitter {
 
   private currentState: LinkState = 'not connected';
   private controlDirectory: string | undefined;
+  /** The current shared connection's socket: a new name for every attempt. */
   private controlPath = '';
+  private attempts = 0;
+  /** Where the Host entry leads, checked at start and pinned afterwards. */
+  private destination: LinkDestination | undefined;
   private master: ChildProcess | undefined;
   private keeping: Promise<void> | undefined;
   private readonly closing = new AbortController();
@@ -130,7 +136,8 @@ export class DesktopLink extends EventEmitter {
     // mkdtemp creates the directory with mode 0700. A new name per start
     // means a socket left by a crashed listener can never be in the way.
     this.controlDirectory = await mkdtemp(join(this.options.runtimeDirectory, 'companion-link-'));
-    this.controlPath = join(this.controlDirectory, 's');
+    // The longest socket name this link will use (see holdOneConnection).
+    this.controlPath = join(this.controlDirectory, 's999999');
     if (this.controlPath.length > maximumControlPathLength) {
       await rm(this.controlDirectory, { recursive: true, force: true });
       throw Error(
@@ -174,7 +181,7 @@ export class DesktopLink extends EventEmitter {
       execFile(
         this.ssh,
         resolveArguments(this.host),
-        { timeout: 5000, maxBuffer: 1024 * 1024 },
+        { timeout: 5000, maxBuffer: 1024 * 1024, env: sshEnvironment() },
         (error, stdout, stderr) => {
           if (error) {
             reject(Error(`--linked-desktop: ssh -G ${this.host} failed: ${tail(stderr)}`));
@@ -184,7 +191,7 @@ export class DesktopLink extends EventEmitter {
         },
       );
     });
-    checkResolvedConfiguration(this.host, output);
+    this.destination = checkResolvedConfiguration(this.host, output);
   }
 
   /** End the shared connection and remove the socket directory. */
@@ -253,9 +260,17 @@ export class DesktopLink extends EventEmitter {
    */
   private holdOneConnection(): Promise<boolean> {
     return new Promise((resolve) => {
-      const child = spawn(this.ssh, masterArguments(this.host, this.controlPath), {
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
+      // A socket name of its own for every attempt: a socket left behind by
+      // an earlier attempt is never in the way, and a request can never
+      // reach an earlier, retired connection.
+      this.attempts = (this.attempts % 999_999) + 1;
+      this.controlPath = join(this.controlDirectory!, `s${this.attempts}`);
+
+      const child = spawn(
+        this.ssh,
+        masterArguments(this.host, this.controlPath, this.destination!),
+        { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnvironment() },
+      );
       this.master = child;
 
       let ready = false;
@@ -351,8 +366,10 @@ export class DesktopLink extends EventEmitter {
     const limit = AbortSignal.timeout(request.timeLimitMs);
     const deadline = AbortSignal.any([signal, limit]);
 
+    const master = this.master;
     const child = spawn(this.ssh, requestArguments(this.host, this.controlPath, request.word), {
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: sshEnvironment(),
     });
 
     const answer: Buffer[] = [];
@@ -442,6 +459,12 @@ export class DesktopLink extends EventEmitter {
       throw new LinkedDeviceError(`${file}: the linked device's answer is too long`);
     }
     if (outcome.code === sshFailureStatus) {
+      // The shared connection could not carry the request (its socket gone,
+      // or the link dropped): retire it, so the link reconnects instead of
+      // staying "connected" with nothing usable behind it.
+      if (master !== undefined && master === this.master) {
+        master.kill('SIGTERM');
+      }
       throw new LinkUnavailableError(tail(errors) || 'ssh failed');
     }
     if (outcome.code !== 0) {

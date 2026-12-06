@@ -16,9 +16,14 @@ import {
   checkResolvedConfiguration,
   masterArguments,
   requestArguments,
+  sshEnvironment,
 } from '../../src/linked-desktop/ssh-arguments.ts';
 import { Ignore } from '../../src/processors/ignore.ts';
 import { TypingWithoutLink } from '../../src/processors/linked/typing-without-link.ts';
+import { TypingThroughLink } from '../../src/processors/linked/typing-through-link.ts';
+import { DeliveryInterruptedError } from '../../src/core/delivery-error.ts';
+import { LinkedDeviceError } from '../../src/linked-desktop/errors.ts';
+import type { DesktopLink } from '../../src/linked-desktop/link.ts';
 import { SendTextToApplication } from '../../src/processors/send-text-to-application.ts';
 import { EnterTextToApplication } from '../../src/processors/enter-text-to-application.ts';
 import { TypingWithoutDesktop } from '../../src/processors/headless/typing-without-desktop.ts';
@@ -139,7 +144,19 @@ test('the ssh command lines end with -- HOST WORD and keep the device honest', (
     assert.throws(() => checkHostAlias(host), /Host entry/, host);
   }
 
-  const master = masterArguments('companion-device', '/run/user/1/companion-link-x/s');
+  const master = masterArguments('companion-device', '/run/user/1/companion-link-x/s', {
+    hostName: '127.0.0.1',
+    port: '22022',
+  });
+  // The checked destination is pinned, with proxies off.
+  for (const option of [
+    'HostName=127.0.0.1',
+    'Port=22022',
+    'ProxyCommand=none',
+    'ProxyJump=none',
+  ]) {
+    assert.ok(master.includes(option), option);
+  }
   assert.deepEqual(master.slice(-3), ['--', 'companion-device', 'hold']);
   const request = requestArguments('companion-device', '/run/user/1/companion-link-x/s', 'type');
   assert.deepEqual(request.slice(-3), ['--', 'companion-device', 'type']);
@@ -161,9 +178,21 @@ test('the ssh command lines end with -- HOST WORD and keep the device honest', (
   // Where the Host entry leads (ssh -G): only loopback, no proxy.
   const resolved = (lines: string[]) => lines.join('\n') + '\n';
   for (const name of ['127.0.0.1', '::1', 'localhost']) {
-    checkResolvedConfiguration('d', resolved([`hostname ${name}`, 'port 22022']));
+    assert.deepEqual(
+      checkResolvedConfiguration('d', resolved([`hostname ${name}`, 'port 22022'])),
+      {
+        hostName: name,
+        port: '22022',
+      },
+    );
   }
-  checkResolvedConfiguration('d', resolved(['hostname 127.0.0.1', 'proxycommand none']));
+  checkResolvedConfiguration('d', resolved(['hostname 127.0.0.1', 'port 22', 'proxycommand none']));
+  for (const port of ['port 0', 'port 70000', 'port x', 'port 22; id']) {
+    assert.throws(
+      () => checkResolvedConfiguration('d', resolved(['hostname 127.0.0.1', port])),
+      /no valid Port/,
+    );
+  }
   for (const lines of [
     ['hostname companion-device', 'port 22'],
     ['hostname laptop.example.ts.net'],
@@ -174,10 +203,23 @@ test('the ssh command lines end with -- HOST WORD and keep the device honest', (
   }
   for (const proxy of ['proxycommand nc %h %p', 'proxyjump jump.example']) {
     assert.throws(
-      () => checkResolvedConfiguration('d', resolved(['hostname 127.0.0.1', proxy])),
+      () => checkResolvedConfiguration('d', resolved(['hostname 127.0.0.1', 'port 22', proxy])),
       /must not use a proxy/,
     );
   }
+});
+
+test('ssh runs with a minimal environment: nothing for SendEnv to send', () => {
+  const kept = sshEnvironment({
+    HOME: '/home/user',
+    PATH: '/usr/bin',
+    USER: 'user',
+    LOGNAME: 'user',
+    COMPANION_LLM_API_KEY: 'secret',
+    LANG: 'C.UTF-8',
+    SSH_AUTH_SOCK: '/run/agent',
+  });
+  assert.deepEqual(kept, { HOME: '/home/user', PATH: '/usr/bin', USER: 'user', LOGNAME: 'user' });
 });
 
 test('a prefix is shared only by one processor that needs a screenshot and one that does not', () => {
@@ -296,4 +338,54 @@ test('linked typing: the device screenshot decides who answers insert and enter'
   assert.equal(linked?.label, 'Not typed: the linked device is not connected');
   assert.deepEqual(linked?.prefixes, ['insert', 'enter']);
   assert.equal(linked?.supportsInference, false);
+});
+
+test("typing through the link keeps the device's reason in the log", async () => {
+  const lines: string[] = [];
+  const log = (stage: string, detail: string) => lines.push(`${stage} ${detail}`);
+  const windowJson = JSON.stringify({
+    address: frame.screenshot.window.address,
+    class: 'editor',
+    title: 'Document',
+    at: [0, 0],
+    size: [100, 100],
+    monitor: 0,
+    mapped: true,
+    hidden: false,
+  });
+  const runs: string[] = [];
+  const link = {
+    runFor(window: string) {
+      runs.push(window);
+      return async (file: string) => {
+        if (file === 'hyprctl') {
+          return Buffer.from(windowJson);
+        }
+        throw new LinkedDeviceError(
+          'wtype on the linked device: companion-link: not typed: another window is in front',
+        );
+      };
+    },
+  } as unknown as DesktopLink;
+
+  const typing = new TypingThroughLink(new SendTextToApplication(log), false, link, log);
+  assert.equal(typing.name, 'SEND_TEXT_TO_APPLICATION');
+  assert.deepEqual(typing.prefixes, ['insert']);
+  assert.equal(typing.instruction, new SendTextToApplication(log).instruction);
+
+  await assert.rejects(
+    typing.process({ ...frame, utterance: 'hello' }, signal()),
+    DeliveryInterruptedError,
+  );
+  assert.deepEqual(runs, [frame.screenshot.window.address], 'typed only for the frame window');
+  assert.ok(
+    lines.some((line) =>
+      /linked Typing on the linked device: .*another window is in front/.test(line),
+    ),
+    lines.join('\n'),
+  );
+
+  const enter = new TypingThroughLink(new EnterTextToApplication(log), true, link, log);
+  assert.equal(enter.name, 'ENTER_TEXT_TO_APPLICATION');
+  assert.equal(enter.instruction, undefined, 'the model can never choose Enter');
 });

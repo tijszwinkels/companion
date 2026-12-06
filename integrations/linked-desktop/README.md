@@ -55,8 +55,8 @@ The link gives the server exactly these requests, and nothing else:
 | `activewindow` | `hyprctl -j activewindow`                             |
 | `monitors`     | `hyprctl -j monitors`                                 |
 | `screenshot`   | `grim -t png -s SCALE -g "X,Y WxH" -` (one rectangle) |
-| `type`         | `wtype -d 1 -- TEXT`, only into the window named      |
-| `key-return`   | `wtype -k Return`, only into the window named         |
+| `type`         | `wtype -d 1 -- TEXT`, if the window named is in front |
+| `key-return`   | `wtype -k Return`, if the window named is in front    |
 | `hold`         | nothing; keeps the shared connection open             |
 
 That is still a lot. Whoever controls the listener's account on the server can, while
@@ -79,9 +79,12 @@ argument. Nothing is evaluated, split or used as a program name. Text with
 control characters (a newline, for example) is refused on both sides.
 Window titles come back as JSON and are never sent back to the device.
 
-**Only into the window it was meant for.** Right before typing or pressing
-Return, the entry script checks that the window the listener named is still
-in front; if you switched to another window meanwhile, nothing is typed.
+**Into the window it was meant for.** Right before typing starts, and again
+right before Return, the entry script checks that the window the listener
+named is in front; if you switched to another window meanwhile, nothing is
+typed. Once typing has started, it goes on into whatever has focus: switching
+windows halfway through a long dictation sends the rest there, as on a local
+desktop.
 
 **Typing that is cut off.** While the device types (or presses Return), the
 listener keeps the request's input open. If that input ends early (the
