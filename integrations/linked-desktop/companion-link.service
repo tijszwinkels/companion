@@ -20,14 +20,21 @@
 
 [Unit]
 Description=Companion linked desktop: connection to the Companion server
-# Only while the graphical session runs: it starts and stops with it.
+# Only while the graphical session runs: it starts and stops with it, and
+# does not start at all without it (for example from an SSH login).
 PartOf=graphical-session.target
+Requisite=graphical-session.target
 After=graphical-session.target
 # Keep retrying for as long as the session runs (see RestartSec).
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# -f with ExitOnForwardFailure: ssh goes to the background only once the
+# forward exists on the server, so the service counts as started only then;
+# a start that stalls anywhere before (connecting, authenticating, the
+# forward) is ended after TimeoutStartSec and started again.
+Type=forking
+TimeoutStartSec=30
 # -N: no command on the server, only the forward. ExitOnForwardFailure: exit
 # (and be restarted) when the server's port cannot be bound, instead of
 # running on without a forward. ConnectTimeout: a server that accepts the
@@ -37,7 +44,7 @@ Type=simple
 # shared with other ssh processes, so stopping this service really closes
 # the forward. The forward binds the server's loopback only, and leads to
 # this computer's loopback only.
-ExecStart=/usr/bin/ssh -N -T \
+ExecStart=/usr/bin/ssh -f -N -T \
     -o BatchMode=yes \
     -o StrictHostKeyChecking=yes \
     -o ExitOnForwardFailure=yes \

@@ -23,7 +23,13 @@ import { DesktopLink } from '../../src/linked-desktop/link.ts';
 import { LinkedScreenSensor } from '../../src/sensors/screen/linked-sensor.ts';
 import { ScreenUnavailableError } from '../../src/sensors/screen/sensor.ts';
 import { root } from '../headless-fixture.ts';
-import { accepting, eventually, linkedRig, type LinkedRig } from '../linked-desktop-rig.ts';
+import {
+  accepting,
+  eventually,
+  linkedRig,
+  processesNaming,
+  type LinkedRig,
+} from '../linked-desktop-rig.ts';
 import { freePort } from '../remote-fixture.ts';
 
 const run = promisify(execFile);
@@ -128,33 +134,53 @@ async function serverSshd(context: TestContext, rig: LinkedRig, forwardPort: num
   return { deviceConfig, directory };
 }
 
-/** The service's command, with the test's ports, run as the device would. */
+/**
+ * The service's command, with the test's ports, run as systemd would run it
+ * (Type=forking): the command returns once ssh went to the background,
+ * which with -f and ExitOnForwardFailure is only once the forward exists on
+ * the server. `started` is its exit status; `stop()` ends the backgrounded
+ * ssh, as stopping the service does.
+ */
 async function startService(
   context: TestContext,
   deviceConfig: string,
   forwardPort: number,
   devicePort: number,
-): Promise<{ child: ChildProcess; ended: Promise<number | null> }> {
+): Promise<{ started: number | null; stop: () => Promise<void> }> {
   const args = await execStart();
   assert.equal(args[0], '/usr/bin/ssh');
+  assert.ok(args.includes('-f'));
   const forward = args.indexOf('-R');
   assert.equal(args[forward + 1], '127.0.0.1:22022:127.0.0.1:22');
   args[forward + 1] = `127.0.0.1:${forwardPort}:127.0.0.1:${devicePort}`;
 
   const child = spawn(args[0], ['-F', deviceConfig, ...args.slice(1)], { stdio: 'ignore' });
-  const ended = new Promise<number | null>((resolve) =>
+  const started = await new Promise<number | null>((resolve) =>
     child.once('close', (code) => resolve(code)),
   );
-  context.after(async () => {
-    child.kill('SIGTERM');
-    await ended;
-  });
-  return { child, ended };
+
+  // The backgrounded ssh is the process whose command line names this
+  // test's device configuration.
+  const stop = async () => {
+    for (const pid of await processesNaming(deviceConfig)) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        // Already gone.
+      }
+    }
+    await eventually(async () => (await processesNaming(deviceConfig)).length === 0);
+  };
+  context.after(stop);
+  return { started, stop };
 }
 
 test('the service file is valid systemd', async () => {
   const unit = await readFile(serviceFile, 'utf8');
   assert.match(unit, /^PartOf=graphical-session\.target$/m);
+  assert.match(unit, /^Requisite=graphical-session\.target$/m);
+  assert.match(unit, /^Type=forking$/m);
+  assert.match(unit, /^TimeoutStartSec=30$/m);
   assert.match(unit, /^Restart=always$/m);
 
   const args = await execStart();
@@ -210,28 +236,31 @@ test('the connection as designed: the service holds the forward; stopping it cut
 
   // The service starts: the forward appears and the link connects.
   let service = await startService(context, deviceConfig, forwardPort, rig.sshdPort);
+  assert.equal(service.started, 0);
+  // Started means the forward already exists.
+  await accepting(forwardPort);
   await eventually(async () => link.connected, 30_000, 'the link through the forward');
   const shot = await screen.capture(new AbortController().signal);
   assert.equal(shot.window.app, 'stand-in-editor');
 
   // Stopping the service cuts all access.
-  service.child.kill('SIGTERM');
-  await service.ended;
+  await service.stop();
   await eventually(async () => !link.connected, 30_000, 'the link to drop');
   await assert.rejects(screen.capture(new AbortController().signal), ScreenUnavailableError);
 
   // Started again: the link returns by itself.
   service = await startService(context, deviceConfig, forwardPort, rig.sshdPort);
+  assert.equal(service.started, 0);
   await eventually(async () => link.connected, 30_000, 'the link to return');
   assert.equal((await screen.capture(new AbortController().signal)).window.app, 'stand-in-editor');
-  service.child.kill('SIGTERM');
-  await service.ended;
+  await service.stop();
 
   // A forward the server's key line does not permit: the service exits at
   // once instead of running without its forward.
   const otherPort = await freePort();
   const refused = await startService(context, deviceConfig, otherPort, rig.sshdPort);
-  assert.notEqual(await refused.ended, 0);
+  assert.notEqual(refused.started, 0);
+  assert.deepEqual(await processesNaming(deviceConfig), [], 'nothing went to the background');
 });
 
 test("the device's key opens nothing on the server but the forward", async (context) => {

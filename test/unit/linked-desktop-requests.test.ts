@@ -16,13 +16,14 @@ import {
   checkResolvedConfiguration,
   masterArguments,
   requestArguments,
+  privateConfiguration,
   sshEnvironment,
 } from '../../src/linked-desktop/ssh-arguments.ts';
 import { Ignore } from '../../src/processors/ignore.ts';
 import { TypingWithoutLink } from '../../src/processors/linked/typing-without-link.ts';
 import { TypingThroughLink } from '../../src/processors/linked/typing-through-link.ts';
 import { DeliveryInterruptedError } from '../../src/core/delivery-error.ts';
-import { LinkedDeviceError } from '../../src/linked-desktop/errors.ts';
+import { LinkedDeviceError, LinkUnavailableError } from '../../src/linked-desktop/errors.ts';
 import type { DesktopLink } from '../../src/linked-desktop/link.ts';
 import { SendTextToApplication } from '../../src/processors/send-text-to-application.ts';
 import { EnterTextToApplication } from '../../src/processors/enter-text-to-application.ts';
@@ -33,7 +34,9 @@ test('exactly the calls of capture.ts and type-text.ts become requests', () => {
   const activeWindow = linkRequestFor('hyprctl', ['-j', 'activewindow']);
   assert.equal(activeWindow.word, 'activewindow');
   assert.equal(activeWindow.input.length, 0);
-  assert.equal(activeWindow.keepInputOpen, false);
+  // Every request keeps its input open: its end is how the device learns
+  // that the listener gave up.
+  assert.equal(activeWindow.keepInputOpen, true);
 
   assert.equal(linkRequestFor('hyprctl', ['-j', 'monitors']).word, 'monitors');
 
@@ -124,7 +127,7 @@ test('every other program or argument shape is refused before the link', () => {
 
 test('typed text with a control character or too many bytes is refused', () => {
   const type = (text: string) => linkRequestFor('wtype', ['-d', '1', '--', text], '0xabc');
-  for (const text of ['a\nb', 'a\rb', 'a\tb', 'a\u0000b', 'a\u001bb', 'a\u007fb']) {
+  for (const text of ['a\nb', 'a\rb', 'a\tb', 'a\u0000b', 'a\u001bb', 'a\u007fb', 'a\u0085b']) {
     assert.throws(() => type(text), /control character/);
   }
 
@@ -144,21 +147,18 @@ test('the ssh command lines end with -- HOST WORD and keep the device honest', (
     assert.throws(() => checkHostAlias(host), /Host entry/, host);
   }
 
-  const master = masterArguments('companion-device', '/run/user/1/companion-link-x/s', {
-    hostName: '127.0.0.1',
-    port: '22022',
-  });
-  // The checked destination is pinned, with proxies off.
-  for (const option of [
-    'HostName=127.0.0.1',
-    'Port=22022',
-    'ProxyCommand=none',
-    'ProxyJump=none',
-  ]) {
-    assert.ok(master.includes(option), option);
-  }
+  const master = masterArguments(
+    'companion-device',
+    '/run/user/1/companion-link-x/s',
+    '/run/user/1/companion-link-x/config',
+  );
   assert.deepEqual(master.slice(-3), ['--', 'companion-device', 'hold']);
-  const request = requestArguments('companion-device', '/run/user/1/companion-link-x/s', 'type');
+  const request = requestArguments(
+    'companion-device',
+    '/run/user/1/companion-link-x/s',
+    '/run/user/1/companion-link-x/config',
+    'type',
+  );
   assert.deepEqual(request.slice(-3), ['--', 'companion-device', 'type']);
 
   for (const args of [master, request]) {
@@ -169,6 +169,8 @@ test('the ssh command lines end with -- HOST WORD and keep the device honest', (
     assert.match(options, /-o ForwardAgent=no/);
     assert.match(options, /-o PermitLocalCommand=no/);
     assert.match(options, /-S \/run\/user\/1\/companion-link-x\/s/);
+    // Only the private configuration file.
+    assert.match(options, /-F \/run\/user\/1\/companion-link-x\/config/);
   }
   assert.ok(master.includes('-M'));
   assert.match(request.join(' '), /-o ControlMaster=no/);
@@ -178,12 +180,54 @@ test('the ssh command lines end with -- HOST WORD and keep the device honest', (
   // Where the Host entry leads (ssh -G): only loopback, no proxy.
   const resolved = (lines: string[]) => lines.join('\n') + '\n';
   for (const name of ['127.0.0.1', '::1', 'localhost']) {
-    assert.deepEqual(
-      checkResolvedConfiguration('d', resolved([`hostname ${name}`, 'port 22022'])),
-      {
-        hostName: name,
-        port: '22022',
-      },
+    const checked = checkResolvedConfiguration('d', resolved([`hostname ${name}`, 'port 22022']));
+    assert.equal(checked.hostName, name);
+    assert.equal(checked.port, '22022');
+  }
+
+  // Only these settings reach the private configuration; SendEnv, SetEnv,
+  // LocalCommand and the rest of `ssh -G` are left behind.
+  const checked = checkResolvedConfiguration(
+    'companion-device',
+    resolved([
+      'hostname 127.0.0.1',
+      'port 22022',
+      'user you',
+      'identityfile ~/.ssh/companion-listener',
+      'identityfile ~/.ssh/id_ed25519',
+      'identitiesonly yes',
+      'hostkeyalias companion-device',
+      'userknownhostsfile ~/.ssh/known_hosts ~/.ssh/known_hosts2',
+      'globalknownhostsfile /etc/ssh/ssh_known_hosts',
+      'sendenv COMPANION_LLM_API_KEY',
+      'setenv SECRET=1',
+      'localcommand touch /tmp/x',
+      'permitlocalcommand yes',
+    ]),
+  );
+  assert.equal(
+    privateConfiguration('companion-device', checked),
+    [
+      'Host companion-device',
+      '  HostName 127.0.0.1',
+      '  Port 22022',
+      '  User you',
+      '  IdentitiesOnly yes',
+      '  IdentityFile ~/.ssh/companion-listener',
+      '  IdentityFile ~/.ssh/id_ed25519',
+      '  HostKeyAlias companion-device',
+      '  UserKnownHostsFile ~/.ssh/known_hosts ~/.ssh/known_hosts2',
+      '  GlobalKnownHostsFile /etc/ssh/ssh_known_hosts',
+      '',
+    ].join('\n'),
+  );
+
+  // A value that would not read back as one value is refused.
+  for (const line of ['user a b', 'identityfile "x"', 'hostkeyalias a#b', 'user x\\y']) {
+    assert.throws(
+      () => checkResolvedConfiguration('d', resolved(['hostname 127.0.0.1', 'port 22', line])),
+      /not a plain value/,
+      line,
     );
   }
   checkResolvedConfiguration('d', resolved(['hostname 127.0.0.1', 'port 22', 'proxycommand none']));
@@ -388,4 +432,68 @@ test("typing through the link keeps the device's reason in the log", async () =>
   const enter = new TypingThroughLink(new EnterTextToApplication(log), true, link, log);
   assert.equal(enter.name, 'ENTER_TEXT_TO_APPLICATION');
   assert.equal(enter.instruction, undefined, 'the model can never choose Enter');
+});
+
+test('typing through the link: known not connected is skipped; a lost Return is said', async () => {
+  const lines: string[] = [];
+  const log = (stage: string, detail: string) => lines.push(`${stage} ${detail}`);
+  const intents: string[] = [];
+  const outcomes: string[] = [];
+  const activity = {
+    intentRecognized: (_id: number, intent: string) => intents.push(intent),
+    outcome: (_id: number, outcome: string) => outcomes.push(outcome),
+  };
+  const windowJson = JSON.stringify({
+    address: frame.screenshot.window.address,
+    class: 'editor',
+    title: 'Document',
+    at: [0, 0],
+    size: [100, 100],
+    monitor: 0,
+    mapped: true,
+    hidden: false,
+  });
+
+  // The link is down before anything reaches the keyboard: the listener's
+  // own focus check fails. Nothing was typed: skipped, with the reason.
+  const down = {
+    runFor: () => async () => {
+      throw new LinkUnavailableError();
+    },
+  } as unknown as DesktopLink;
+  const typing = new TypingThroughLink(
+    new SendTextToApplication(log),
+    false,
+    down,
+    log,
+    activity as never,
+  );
+  await typing.process({ ...frame, utterance: 'hello' }, signal());
+  assert.deepEqual(intents, ['TYPING_WITHOUT_LINK']);
+  assert.deepEqual(outcomes, ['skipped']);
+
+  // The link drops right after Return was asked for: interrupted, and the
+  // log says that Return may have been pressed.
+  const returnLost = {
+    runFor: () => async (file: string, args: string[]) => {
+      if (file === 'hyprctl') {
+        return Buffer.from(windowJson);
+      }
+      if (args[0] === '-k') {
+        const lost = new LinkUnavailableError('Connection closed');
+        lost.request = 'key-return';
+        throw lost;
+      }
+      return Buffer.alloc(0);
+    },
+  } as unknown as DesktopLink;
+  const enter = new TypingThroughLink(new EnterTextToApplication(log), true, returnLost, log);
+  await assert.rejects(
+    enter.process({ ...frame, utterance: 'go' }, signal()),
+    DeliveryInterruptedError,
+  );
+  assert.ok(
+    lines.some((line) => /Return may already have been pressed/.test(line)),
+    lines.join('\n'),
+  );
 });

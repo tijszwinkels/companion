@@ -37,7 +37,7 @@
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -48,8 +48,9 @@ import {
   checkResolvedConfiguration,
   masterArguments,
   requestArguments,
+  privateConfiguration,
   sshEnvironment,
-  type LinkDestination,
+  type LinkConfiguration,
   resolveArguments,
 } from './ssh-arguments.ts';
 
@@ -101,8 +102,10 @@ export class DesktopLink extends EventEmitter {
   /** The current shared connection's socket: a new name for every attempt. */
   private controlPath = '';
   private attempts = 0;
-  /** Where the Host entry leads, checked at start and pinned afterwards. */
-  private destination: LinkDestination | undefined;
+  /** The checked settings of the Host entry (ssh-arguments.ts). */
+  private configuration: LinkConfiguration | undefined;
+  /** The private ssh configuration file every ssh of the link reads alone. */
+  private configurationPath = '';
   private master: ChildProcess | undefined;
   private keeping: Promise<void> | undefined;
   private readonly closing = new AbortController();
@@ -137,14 +140,22 @@ export class DesktopLink extends EventEmitter {
     // means a socket left by a crashed listener can never be in the way.
     this.controlDirectory = await mkdtemp(join(this.options.runtimeDirectory, 'companion-link-'));
     // The longest socket name this link will use (see holdOneConnection).
-    this.controlPath = join(this.controlDirectory, 's999999');
-    if (this.controlPath.length > maximumControlPathLength) {
+    // The limit is in bytes, as the kernel counts it.
+    const longest = Buffer.byteLength(join(this.controlDirectory, 's999999'));
+    if (longest > maximumControlPathLength) {
       await rm(this.controlDirectory, { recursive: true, force: true });
       throw Error(
         `--linked-desktop needs a shorter XDG_RUNTIME_DIR: the link's socket path ` +
-          `would be ${this.controlPath.length} characters (at most ${maximumControlPathLength})`,
+          `would be ${longest} bytes (at most ${maximumControlPathLength})`,
       );
     }
+
+    // The private ssh configuration (ssh-arguments.ts), in the same
+    // private directory.
+    this.configurationPath = join(this.controlDirectory, 'config');
+    await writeFile(this.configurationPath, privateConfiguration(this.host, this.configuration!), {
+      mode: 0o600,
+    });
 
     this.options.log(`Linked desktop ${this.host}: connecting`);
     this.keeping = this.keepConnected();
@@ -191,7 +202,7 @@ export class DesktopLink extends EventEmitter {
         },
       );
     });
-    this.destination = checkResolvedConfiguration(this.host, output);
+    this.configuration = checkResolvedConfiguration(this.host, output);
   }
 
   /** End the shared connection and remove the socket directory. */
@@ -266,9 +277,10 @@ export class DesktopLink extends EventEmitter {
       this.attempts = (this.attempts % 999_999) + 1;
       this.controlPath = join(this.controlDirectory!, `s${this.attempts}`);
 
+      const controlPath = this.controlPath;
       const child = spawn(
         this.ssh,
-        masterArguments(this.host, this.controlPath, this.destination!),
+        masterArguments(this.host, controlPath, this.configurationPath),
         { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnvironment() },
       );
       this.master = child;
@@ -333,7 +345,12 @@ export class DesktopLink extends EventEmitter {
         this.closing.signal.removeEventListener('abort', stop);
         this.master = undefined;
         this.setState('not connected', reason);
-        resolve(ready);
+
+        // A killed ssh cannot remove its socket: remove it here, so failed
+        // attempts leave nothing behind.
+        rm(controlPath, { force: true })
+          .catch(() => {})
+          .finally(() => resolve(ready));
       };
 
       child.once('error', (error) => finish(error.message));
@@ -367,10 +384,14 @@ export class DesktopLink extends EventEmitter {
     const deadline = AbortSignal.any([signal, limit]);
 
     const master = this.master;
-    const child = spawn(this.ssh, requestArguments(this.host, this.controlPath, request.word), {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: sshEnvironment(),
-    });
+    const child = spawn(
+      this.ssh,
+      requestArguments(this.host, this.controlPath, this.configurationPath, request.word),
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: sshEnvironment(),
+      },
+    );
 
     const answer: Buffer[] = [];
     let answerBytes = 0;
@@ -449,29 +470,49 @@ export class DesktopLink extends EventEmitter {
     if (signal.aborted) {
       throw signal.reason;
     }
-    if (limit.aborted) {
-      throw new LinkUnavailableError(`no answer within ${request.timeLimitMs / 1000} s`);
-    }
-    if (outcome.failure) {
-      throw new LinkUnavailableError(outcome.failure.message);
-    }
-    if (tooLong) {
-      throw new LinkedDeviceError(`${file}: the linked device's answer is too long`);
-    }
-    if (outcome.code === sshFailureStatus) {
+    const failure = this.failureOf(outcome, limit, request.timeLimitMs, tooLong, errors, file);
+    if (failure !== undefined) {
+      // Which request failed: for `key-return` the keystroke may have been
+      // made even though its answer was lost (TypingThroughLink says so).
+      failure.request = request.word;
+
       // The shared connection could not carry the request (its socket gone,
       // or the link dropped): retire it, so the link reconnects instead of
       // staying "connected" with nothing usable behind it.
-      if (master !== undefined && master === this.master) {
+      if (outcome.code === sshFailureStatus && master !== undefined && master === this.master) {
         master.kill('SIGTERM');
       }
-      throw new LinkUnavailableError(tail(errors) || 'ssh failed');
-    }
-    if (outcome.code !== 0) {
-      const detail = tail(errors) || `exit status ${outcome.code}`;
-      throw new LinkedDeviceError(`${file} on the linked device: ${detail}`);
+      throw failure;
     }
 
     return Buffer.concat(answer);
+  }
+
+  /** The error for a request that ended, or nothing when it succeeded. */
+  private failureOf(
+    outcome: { code: number | null; failure?: Error },
+    limit: AbortSignal,
+    timeLimitMs: number,
+    tooLong: boolean,
+    errors: string,
+    file: string,
+  ): LinkUnavailableError | LinkedDeviceError | undefined {
+    if (limit.aborted) {
+      return new LinkUnavailableError(`no answer within ${timeLimitMs / 1000} s`);
+    }
+    if (outcome.failure) {
+      return new LinkUnavailableError(outcome.failure.message);
+    }
+    if (tooLong) {
+      return new LinkedDeviceError(`${file}: the linked device's answer is too long`);
+    }
+    if (outcome.code === sshFailureStatus) {
+      return new LinkUnavailableError(tail(errors) || 'ssh failed');
+    }
+    if (outcome.code !== 0) {
+      const detail = tail(errors) || `exit status ${outcome.code}`;
+      return new LinkedDeviceError(`${file} on the linked device: ${detail}`);
+    }
+    return undefined;
   }
 }

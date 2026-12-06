@@ -20,6 +20,13 @@
 export const linkNotConnected = 'the linked device is not connected';
 
 export class LinkUnavailableError extends Error {
+  /**
+   * The request that failed, when one was under way. A `key-return` that
+   * failed this way may still have pressed Return on the device: the
+   * answer, not necessarily the keystroke, was lost.
+   */
+  request?: string;
+
   constructor(detail?: string) {
     const message = detail ? `${linkNotConnected} (${detail})` : linkNotConnected;
     super(message);
@@ -28,6 +35,9 @@ export class LinkUnavailableError extends Error {
 }
 
 export class LinkedDeviceError extends Error {
+  /** The request the device refused or failed. */
+  request?: string;
+
   constructor(message: string) {
     super(message);
     this.name = 'LinkedDeviceError';

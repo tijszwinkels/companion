@@ -16,13 +16,20 @@
  * (the link was down at the end of speech) go to TypingWithoutLink instead,
  * which shares the prefixes (see `UserSensorRouter`).
  *
+ * When the link is found down before anything was sent to the keyboard
+ * (the listener's own focus check could not reach the device), nothing was
+ * typed and that is known: the utterance is recorded as TYPING_WITHOUT_LINK,
+ * skipped, exactly as when the link was down at the end of speech.
+ *
  * Input: a frame with the device's screenshot. Output: the outcomes of
- * `typeIntoCapturedWindow` (sent, skipped, interrupted or an error).
+ * `typeIntoCapturedWindow` (sent, skipped, interrupted or an error), or
+ * skipped as above.
  */
 
 import type { Activity } from '../../core/activity.ts';
 import type { DeliveryControl } from '../../core/delivery-control.ts';
 import { DeliveryInterruptedError } from '../../core/delivery-error.ts';
+import { LinkUnavailableError, linkNotConnected } from '../../linked-desktop/errors.ts';
 import type { Log, UserSensorFrame, UserSensorProcessor } from '../../core/frame.ts';
 import type { UserSensorRouter } from '../../core/router.ts';
 import type { DesktopLink } from '../../linked-desktop/link.ts';
@@ -69,12 +76,27 @@ export class TypingThroughLink implements UserSensorProcessor {
         pressEnter: this.pressEnter,
       });
     } catch (error) {
+      // Before any keyboard request (typeText's first focus check): nothing
+      // was typed, and the link is down. Not an error: refused, with the
+      // reason, as for a frame without a screenshot (TypingWithoutLink).
+      if (error instanceof LinkUnavailableError && !signal.aborted) {
+        this.log('skipped', `Not typed: ${linkNotConnected}`, frame.id);
+        this.activity.intentRecognized?.(frame.id, 'TYPING_WITHOUT_LINK');
+        this.activity.outcome?.(frame.id, 'skipped');
+        return;
+      }
+
       // An interrupted delivery is logged by the pipeline with its general
       // message only ("some text may have been inserted"). Say what the
       // device or the link reported, for example that another window was in
-      // front and nothing was typed.
+      // front and nothing was typed, or that Return may have been pressed.
       if (error instanceof DeliveryInterruptedError && error.cause instanceof Error) {
-        this.log('linked', `Typing on the linked device: ${error.cause.message}`, frame.id);
+        const cause = error.cause;
+        let detail = cause.message;
+        if (cause instanceof LinkUnavailableError && cause.request === 'key-return') {
+          detail += '; Return may already have been pressed';
+        }
+        this.log('linked', `Typing on the linked device: ${detail}`, frame.id);
       }
       throw error;
     }

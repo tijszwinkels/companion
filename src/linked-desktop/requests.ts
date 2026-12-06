@@ -60,10 +60,10 @@ export interface LinkRequest {
   input: Buffer;
 
   /**
-   * Keep standard input open until the device answers. Only for the
-   * keyboard requests: the entry script stops typing (or Return) when its
-   * input ends early, which is how the device learns that the listener gave
-   * up or the link dropped.
+   * Keep standard input open until the device answers. Always true: the
+   * entry script stops (or does not start) its program when its input ends
+   * early, which is how the device learns that the listener gave up or the
+   * link dropped. Kept as a field so the rule stays visible here.
    */
   keepInputOpen: boolean;
 
@@ -103,11 +103,13 @@ const maximumScaledSide = 1280.5;
 const windowPattern = /^0x[0-9a-fA-F]{1,16}$/;
 
 /**
- * Text may hold any character except control characters. type-text.ts has
- * already replaced them with spaces; a control character here means a caller
- * that does not follow that rule, and a newline would press Enter.
+ * Text may hold any character except control characters (C0, DEL and C1).
+ * type-text.ts has already replaced C0 and DEL with spaces; a control
+ * character here means a caller that does not follow that rule (a newline
+ * would press Enter). C1 characters do not occur in recognised speech; text
+ * with one is refused rather than typed.
  */
-const controlCharacterPattern = /[\u0000-\u001f\u007f]/;
+const controlCharacterPattern = /[\u0000-\u001f\u007f-\u009f]/;
 
 function refuse(file: string, args: readonly string[]): never {
   // The arguments may hold dictated text: name only their count.
@@ -131,7 +133,7 @@ export function linkRequestFor(
       return {
         word: 'activewindow',
         input: empty,
-        keepInputOpen: false,
+        keepInputOpen: true,
         timeLimitMs: queryTimeLimitMs,
       };
     }
@@ -139,7 +141,7 @@ export function linkRequestFor(
       return {
         word: 'monitors',
         input: empty,
-        keepInputOpen: false,
+        keepInputOpen: true,
         timeLimitMs: queryTimeLimitMs,
       };
     }
@@ -174,7 +176,7 @@ export function linkRequestFor(
     return {
       word: 'screenshot',
       input: Buffer.from(line, 'ascii'),
-      keepInputOpen: false,
+      keepInputOpen: true,
       timeLimitMs: queryTimeLimitMs,
     };
   }

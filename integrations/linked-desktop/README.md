@@ -90,7 +90,9 @@ desktop.
 listener keeps the request's input open. If that input ends early (the
 listener gave up, or the link dropped), the entry script stops `wtype` at
 once. The start of the text may then already be typed. The listener reports
-the utterance as interrupted. Every program also has its own time limit on
+the utterance as interrupted. If the link drops right after the listener
+asked for Return, Return may already have been pressed even though its
+answer was lost; the listener's log says so. Every program also has its own time limit on
 the device.
 
 ## Requirements
@@ -128,11 +130,34 @@ ssh-keygen -t ed25519 -N '' -C companion-listener -f ~/.ssh/companion-listener
 install -Dm755 integrations/linked-desktop/companion-link-entry ~/.local/bin/companion-link-entry
 ```
 
-Add one line to `~/.ssh/authorized_keys` on the device, with the public key
-from step 1 (`~/.ssh/companion-listener.pub` on the server) at the end:
+The forward makes the device's SSH server reachable from the server, so
+connections that arrive on the device's loopback must not get anything but
+the Companion key: no password, no other key, no forwarding. At the end of
+`/etc/ssh/sshd_config` on the device (as root), then reload its SSH server
+(`systemctl reload sshd`):
+
+```text
+Match Address 127.0.0.1,::1
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    AuthorizedKeysFile .ssh/companion-link_authorized_keys
+    DisableForwarding yes
+    PermitTTY no
+    PermitUserRC no
+```
+
+Connections from the device's own loopback then accept only keys in
+`~/.ssh/companion-link_authorized_keys` (this also applies to an `ssh
+localhost` of your own). Put one line in that file, with the public key from
+step 1 (`~/.ssh/companion-listener.pub` on the server) at the end:
 
 ```text
 restrict,from="127.0.0.1,::1",command="/home/you/.local/bin/companion-link-entry" ssh-ed25519 AAAA… companion-listener
+```
+
+```sh
+chmod 600 ~/.ssh/companion-link_authorized_keys
 ```
 
 `restrict` allows no terminal and no forwarding; `from=` accepts the key
@@ -260,7 +285,7 @@ stopped.
   again with `systemctl --user start companion-link.service`.
 - **From the next login on:** `systemctl --user disable companion-link.service`.
 - **For good:** remove the `companion-listener` line from the device's
-  `~/.ssh/authorized_keys`, **then end the connection that is open now**:
+  `~/.ssh/companion-link_authorized_keys`, **then end the connection that is open now**:
   `systemctl --user restart companion-link.service` (or stop it). SSH checks
   the key only when a connection starts, so the listener's open connection
   would keep working until it ends. After that the key opens nothing, even
@@ -268,22 +293,32 @@ stopped.
 
 ## Removal
 
-On the device:
+On the device, first the key, then the connection, then the rest:
 
 ```sh
+rm ~/.ssh/companion-link_authorized_keys
 systemctl --user disable --now companion-link.service
 rm ~/.config/systemd/user/companion-link.service ~/.local/bin/companion-link-entry
 systemctl --user daemon-reload
 ```
 
-Remove the `companion-listener` line from `~/.ssh/authorized_keys`, the
+Then remove the `Match Address 127.0.0.1,::1` block from the device's
+`/etc/ssh/sshd_config` and reload its SSH server, and remove the
 `companion-server` Host entry and, if you like, `~/.ssh/companion-device*`.
 
-On the server, remove the `Match User companion-tunnel` block from
-`/etc/ssh/sshd_config` and reload the SSH server, remove the account
-(`userdel --remove companion-tunnel`), the `companion-device` Host entry and
-known_hosts line and `~/.ssh/companion-listener*`, and start the listener
-without `--linked-desktop`.
+On the server, in this order (the `Match` block is what keeps the device's
+key from opening anything else, so it goes last):
+
+```sh
+rm ~companion-tunnel/.ssh/authorized_keys      # the device's key opens nothing any more
+pkill -KILL -u companion-tunnel                # end its connection, if one is open
+userdel --remove companion-tunnel
+```
+
+Then remove the `Match User companion-tunnel` block from
+`/etc/ssh/sshd_config` and reload the SSH server, the `companion-device`
+Host entry and known_hosts line and `~/.ssh/companion-listener*`, and start
+the listener without `--linked-desktop`.
 
 ## Troubleshooting
 

@@ -98,6 +98,12 @@ export async function standInDevice(
   await mkdir(programs, { recursive: true });
   await mkdir(runtime, { mode: 0o700 });
 
+  // The Hyprland instance the stand-in session variables name, with the
+  // lock file that pairs it with its display (process number, display).
+  const instance = join(runtime, 'hypr', 'stand-in-signature');
+  await mkdir(instance, { recursive: true });
+  await writeFile(join(instance, 'hyprland.lock'), '4242\nwayland-1\n');
+
   const standIn = join(root, 'test/fixtures/linked-device/stand-in.mjs');
   for (const program of standInPrograms) {
     const wrapper = join(programs, program);
@@ -439,6 +445,15 @@ export async function linkedRig(
       'KbdInteractiveAuthentication no',
       'AuthenticationMethods publickey',
       'LogLevel ERROR',
+      // The guide's block for connections arriving on the device's loopback.
+      'Match Address 127.0.0.1,::1',
+      '    AuthenticationMethods publickey',
+      '    PasswordAuthentication no',
+      '    KbdInteractiveAuthentication no',
+      `    AuthorizedKeysFile ${authorizedKeys}`,
+      '    DisableForwarding yes',
+      '    PermitTTY no',
+      '    PermitUserRC no',
       '',
     ].join('\n'),
   );

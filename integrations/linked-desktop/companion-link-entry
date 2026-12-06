@@ -4,7 +4,8 @@
 #
 # SECURITY BOUNDARY. Every line of this file is part of it.
 #
-# It is named by a forced command in ~/.ssh/authorized_keys:
+# It is named by a forced command in ~/.ssh/companion-link_authorized_keys
+# (see README.md for the sshd Match block that uses that file):
 #
 #   restrict,from="127.0.0.1,::1",command="$HOME/.local/bin/companion-link-entry" ssh-ed25519 AAAA… companion-server
 #
@@ -26,16 +27,17 @@
 #   key-return    input: "WINDOW\n"; wtype -k Return
 #
 # WINDOW is the address of the window the keyboard action is for. Right
-# before typing or pressing Return, the window in front is checked again
-# here; if it is another one, nothing is typed. For both keyboard requests
-# the server keeps the input open until the answer: if it ends earlier (the
-# server gave up, or the link dropped), the keyboard program is stopped.
-# Every program runs with a time limit.
+# before typing starts, or before Return, the window in front is checked
+# again here; if it is another one, nothing is typed. For every request the
+# server keeps the input open until the answer: if it ends earlier (the
+# server gave up, or the link dropped), the program is stopped, or not
+# started at all. Every program runs with a time limit.
 #
 # Exit status: the program's (255 becomes 1: ssh uses 255 for its own
 # failures; 124 means its time limit), 64 for a refused request or value,
 # 65 when the window in front is not WINDOW, 69 when no graphical session is
-# found, 75 when a keyboard action was stopped because the input ended early.
+# found, 75 when a program was stopped (or not started) because the input
+# ended early.
 #
 # Programs are found through PATH as sshd sets it; to use another wtype
 # (for example the patched one), set PATH in the forced command:
@@ -84,16 +86,7 @@ finish() {
   if ((status == 255)); then
     status=1
   fi
-  if ((status == 124)); then
-    printf 'companion-link: the program did not finish in time\n' >&2
-  fi
   exit "$status"
-}
-
-# Run a query program with a time limit; nothing reaches its input.
-run_query() {
-  timeout -k 1 "$query_seconds" "$@" </dev/null
-  finish $?
 }
 
 # Read one line of at most MAX bytes into the variable NAME, within ten
@@ -108,11 +101,13 @@ read_line() {
   local read_line_value=''
   local read_line_byte
   local read_line_until=$((SECONDS + 10))
+  local read_line_left
   while :; do
-    if ((SECONDS >= read_line_until)); then
+    read_line_left=$((read_line_until - SECONDS))
+    if ((read_line_left <= 0)); then
       refuse "no $read_line_what"
     fi
-    if ! IFS= read -r -d '' -n 1 -t 10 read_line_byte; then
+    if ! IFS= read -r -d '' -n 1 -t "$read_line_left" read_line_byte; then
       refuse "no $read_line_what"
     fi
     if [[ -z $read_line_byte ]]; then
@@ -159,17 +154,18 @@ check_window_in_front() {
   fi
 }
 
-# Run a keyboard program while watching the input. It is stopped when the
+# Run a desktop program while watching the input. It is stopped when the
 # input ends (or anything more arrives) before it finishes, or when it takes
 # longer than LIMIT seconds; a program that does not stop within two seconds
-# of SIGTERM is killed. Background commands read /dev/null unless told
-# otherwise, hence the explicit descriptor, which only the watcher gets.
-run_keyboard() {
+# of SIGTERM is killed. Its output goes straight to the answer. Background
+# commands read /dev/null unless told otherwise, hence the explicit
+# descriptor, which only the watcher gets.
+run_watched() {
   local limit=$1
   shift
 
-  # The input may already have ended (the server cancelled while the window
-  # was being checked): then nothing is started at all. `read -t 0` reads
+  # The input may already have ended (the server cancelled, for example
+  # while the window was being checked): then nothing is started at all. `read -t 0` reads
   # nothing; it only says whether input or its end is waiting.
   if read -r -t 0; then
     printf 'companion-link: stopped: the server went away\n' >&2
@@ -208,7 +204,7 @@ run_keyboard() {
   wait "$watcher" "$timer" 2>/dev/null
 
   if [[ $finished == "$timer" ]]; then
-    printf 'companion-link: the keyboard action did not finish in time\n' >&2
+    printf 'companion-link: the program did not finish in time\n' >&2
     exit 124
   fi
   printf 'companion-link: stopped: the server went away\n' >&2
@@ -226,9 +222,10 @@ fi
 # The graphical session's variables. sshd starts this script outside the
 # desktop session, so they are found here: first in the user's systemd
 # environment (where Hyprland sessions started by uwsm or with
-# `dbus-update-activation-environment --systemd` put them), then by the
-# session's sockets when there is exactly one. Each value must match a
-# strict pattern; values inherited from sshd are not trusted.
+# `dbus-update-activation-environment --systemd` put them), otherwise the
+# Hyprland instance by its socket when there is exactly one. The display is
+# always the one the instance's lock file names (below). Each value must
+# match a strict pattern; values inherited from sshd are not trusted.
 
 unset WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS
 
@@ -257,20 +254,8 @@ if command -v systemctl >/dev/null 2>&1; then
   done < <(timeout -k 1 3 systemctl --user show-environment 2>/dev/null)
 fi
 
-# Otherwise the session's sockets, when there is exactly one of a kind.
+# Otherwise the Hyprland instance by its socket, when there is exactly one.
 shopt -s nullglob
-if [[ -z ${WAYLAND_DISPLAY-} ]]; then
-  found=()
-  for path in "$XDG_RUNTIME_DIR"/wayland-*; do
-    name=${path##*/}
-    if [[ $name =~ ^wayland-[0-9]+$ && -S $path ]]; then
-      found+=("$name")
-    fi
-  done
-  if ((${#found[@]} == 1)); then
-    WAYLAND_DISPLAY=${found[0]}
-  fi
-fi
 if [[ -z ${HYPRLAND_INSTANCE_SIGNATURE-} ]]; then
   found=()
   for path in "$XDG_RUNTIME_DIR"/hypr/*/.socket.sock; do
@@ -289,27 +274,27 @@ fi
 shopt -u nullglob
 
 # The instance signature names a directory: letters, digits, _ and - only.
-if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE-} && ! $HYPRLAND_INSTANCE_SIGNATURE =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
+if [[ -z ${HYPRLAND_INSTANCE_SIGNATURE-} || ! $HYPRLAND_INSTANCE_SIGNATURE =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
   no_session "HYPRLAND_INSTANCE_SIGNATURE not found"
 fi
 
-# The display and the Hyprland instance must be one session: the window is
-# checked through the one, the keys typed through the other. Hyprland
-# writes its display into its instance's lock file (process number on the
-# first line, display on the second); when it is there, it decides.
-if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE-} ]]; then
-  lock=$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hyprland.lock
-  paired=''
-  if [[ -f $lock ]]; then
-    { IFS= read -r _ && IFS= read -r paired; } <"$lock" || true
-  fi
-  if [[ $paired =~ ^wayland-[0-9]+$ ]]; then
-    if [[ -n ${WAYLAND_DISPLAY-} && $WAYLAND_DISPLAY != "$paired" ]]; then
-      no_session "WAYLAND_DISPLAY does not belong to the Hyprland instance"
-    fi
-    WAYLAND_DISPLAY=$paired
-  fi
+# The display must belong to that Hyprland instance: the window is checked
+# through the one and the keys are typed through the other. Hyprland writes
+# its display into its instance's lock file (its process number on the
+# first line, the display on the second); that file decides. Without it
+# there is no proof that the two are one session, and nothing runs.
+lock=$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hyprland.lock
+paired=''
+if [[ -f $lock ]]; then
+  { IFS= read -r _ && IFS= read -r paired; } <"$lock" || true
 fi
+if [[ ! $paired =~ ^wayland-[0-9]{1,6}$ ]]; then
+  no_session "cannot tell which display belongs to the Hyprland instance"
+fi
+if [[ -n ${WAYLAND_DISPLAY-} && $WAYLAND_DISPLAY != "$paired" ]]; then
+  no_session "WAYLAND_DISPLAY does not belong to the Hyprland instance"
+fi
+WAYLAND_DISPLAY=$paired
 
 for name in WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE; do
   if [[ -z ${!name-} || ! ${!name} =~ $value_pattern ]]; then
@@ -328,11 +313,11 @@ readonly window_pattern='^0x[0-9a-fA-F]{1,16}$'
 
 case "$request" in
   activewindow)
-    run_query hyprctl -j activewindow
+    run_watched "$query_seconds" hyprctl -j activewindow
     ;;
 
   monitors)
-    run_query hyprctl -j monitors
+    run_watched "$query_seconds" hyprctl -j monitors
     ;;
 
   screenshot)
@@ -356,7 +341,7 @@ case "$request" in
     if ! awk -v scale="$scale" -v longest="$longest" 'BEGIN { exit !(scale * longest <= 1280.5) }'; then
       refuse "invalid screenshot rectangle"
     fi
-    run_query grim -t png -s "$scale" -g "$x,$y ${width}x$height" -
+    run_watched "$query_seconds" grim -t png -s "$scale" -g "$x,$y ${width}x$height" -
     ;;
 
   key-return)
@@ -365,7 +350,7 @@ case "$request" in
       refuse "invalid window"
     fi
     check_window_in_front "$window"
-    run_keyboard "$return_seconds" wtype -k Return
+    run_watched "$return_seconds" wtype -k Return
     ;;
 
   type)
@@ -388,16 +373,20 @@ case "$request" in
     if ((${#text} != header)); then
       refuse "the text is incomplete or holds a NUL byte"
     fi
-    if [[ $text == *[[:cntrl:]]* ]]; then
+    # Control characters: C0 and DEL as bytes, C1 (U+0080 to U+009F) as
+    # their UTF-8 form, the bytes C2 80 to C2 9F.
+    if [[ $text == *[[:cntrl:]]* || $text == *$'\xc2'[$'\x80'-$'\x9f']* ]]; then
       refuse "the text holds a control character"
     fi
-    if ! printf '%s' "$text" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1; then
+    # Strict UTF-8: converting to UTF-16 also refuses surrogates and code
+    # points above U+10FFFF, which a UTF-8 to UTF-8 check lets through.
+    if ! printf '%s' "$text" | iconv -f UTF-8 -t UTF-16LE >/dev/null 2>&1; then
       refuse "the text is not valid UTF-8"
     fi
 
     # Typing takes about 5 ms a character; allow four times that.
     check_window_in_front "$window"
-    run_keyboard "$((query_seconds + header / 50))" wtype -d 1 -- "$text"
+    run_watched "$((query_seconds + header / 50))" wtype -d 1 -- "$text"
     ;;
 esac
 

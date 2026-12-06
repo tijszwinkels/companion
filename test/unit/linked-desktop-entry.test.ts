@@ -34,6 +34,14 @@ function typingInput(text: string | Buffer, forWindow = window): Buffer {
   return Buffer.concat([Buffer.from(`${forWindow}\n${bytes.length}\n`), bytes]);
 }
 
+/**
+ * A query as the listener sends it: the input stays open until the answer
+ * (an input that ends early stops the program, or keeps it from starting).
+ */
+function query(device: StandInDevice, request: string, input = '') {
+  return device.runEntry(request, input, {}, { keepOpen: true }).finished;
+}
+
 /** Press Return into the window, as the listener does (input kept open). */
 function pressReturn(device: StandInDevice, forWindow = window) {
   return device.runEntry('key-return', `${forWindow}\n`, {}, { keepOpen: true }).finished;
@@ -62,15 +70,15 @@ async function socketAt(context: TestContext, path: string): Promise<void> {
 test('accepted requests run exactly their program, with the session variables', async (context) => {
   const device = await standInDevice(context);
 
-  const active = await device.runEntry('activewindow').finished;
+  const active = await query(device, 'activewindow');
   assert.equal(active.status, 0, active.stderr);
   assert.equal(JSON.parse(active.stdout.toString()).class, 'stand-in-editor');
 
-  const monitors = await device.runEntry('monitors').finished;
+  const monitors = await query(device, 'monitors');
   assert.equal(monitors.status, 0, monitors.stderr);
   assert.equal(JSON.parse(monitors.stdout.toString())[0].width, 1920);
 
-  const shot = await device.runEntry('screenshot', '0.5 -10 20 640 480\n').finished;
+  const shot = await query(device, 'screenshot', '0.5 -10 20 640 480\n');
   assert.equal(shot.status, 0, shot.stderr);
   assert.deepEqual([...shot.stdout.subarray(1, 4)], [...Buffer.from('PNG')]);
   assert.equal(shot.stdout.readUInt32BE(16), 320);
@@ -216,7 +224,7 @@ test('screenshot values are checked; anything else is refused', async (context) 
   assert.deepEqual(await desktopCalls(device), [], 'grim never ran');
 
   // The largest that Companion asks for passes.
-  const largest = await device.runEntry('screenshot', '0.078125 0 0 16384 100\n').finished;
+  const largest = await query(device, 'screenshot', '0.078125 0 0 16384 100\n');
   assert.equal(largest.status, 0, largest.stderr);
 
   assert.equal(existsSync(marker), false);
@@ -356,16 +364,16 @@ test('every program on the device has a time limit', async (context) => {
   // A query: hyprctl that hangs is ended after ten seconds.
   await device.control({ slowMs: { hyprctl: 60_000 } });
   const start = performance.now();
-  const query = await device.runEntry('monitors').finished;
-  assert.equal(query.status, 124, query.stderr);
-  assert.match(query.stderr, /did not finish in time/);
+  const slow = await query(device, 'monitors');
+  assert.equal(slow.status, 124, slow.stderr);
+  assert.match(slow.stderr, /did not finish in time/);
   assert.ok(performance.now() - start < 13_000);
 
   // Return that hangs is stopped after five seconds, even with the input open.
   await device.control({ slowMs: { wtype: 60_000 } });
   const enter = await pressReturn(device);
   assert.equal(enter.status, 124, enter.stderr);
-  assert.match(enter.stderr, /keyboard action did not finish in time/);
+  assert.match(enter.stderr, /did not finish in time/);
 
   await eventually(
     async () => (await device.programsRunning()).length === 0,
@@ -427,18 +435,18 @@ test('the display and the Hyprland instance are one session', async (context) =>
 
   // The instance's lock file names its display: it must agree with systemd's.
   await writeFile(join(instance, 'hyprland.lock'), '4242\nwayland-2\n');
-  let result = await device.runEntry('activewindow').finished;
+  let result = await query(device, 'activewindow');
   assert.equal(result.status, noSession, result.stderr);
   assert.match(result.stderr, /WAYLAND_DISPLAY does not belong to the Hyprland instance/);
 
   await writeFile(join(instance, 'hyprland.lock'), '4242\nwayland-1\n');
-  result = await device.runEntry('activewindow').finished;
+  result = await query(device, 'activewindow');
   assert.equal(result.status, 0, result.stderr);
 
   // systemd knows only the instance: its lock file supplies the display.
   await device.control({ environment: ['HYPRLAND_INSTANCE_SIGNATURE=stand-in-signature'] });
   await writeFile(join(instance, 'hyprland.lock'), '4242\nwayland-7\n');
-  result = await device.runEntry('activewindow').finished;
+  result = await query(device, 'activewindow');
   assert.equal(result.status, 0, result.stderr);
   assert.equal((await device.calls()).at(-1)?.environment.WAYLAND_DISPLAY, 'wayland-7');
 
@@ -446,7 +454,7 @@ test('the display and the Hyprland instance are one session', async (context) =>
   await device.control({
     environment: ['WAYLAND_DISPLAY=wayland-1', 'HYPRLAND_INSTANCE_SIGNATURE=../../etc'],
   });
-  result = await device.runEntry('activewindow').finished;
+  result = await query(device, 'activewindow');
   assert.equal(result.status, noSession);
 });
 
@@ -516,7 +524,7 @@ test('a program failure is passed on; 255 becomes 1', async (context) => {
   const device = await standInDevice(context);
 
   await device.control({ fail: { hyprctl: 'no compositor' } });
-  const failed = await device.runEntry('activewindow').finished;
+  const failed = await query(device, 'activewindow');
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /hyprctl: no compositor/);
 
@@ -527,22 +535,22 @@ test('a program failure is passed on; 255 becomes 1', async (context) => {
   assert.equal(enter.status, 1);
 });
 
-test('session variables: from systemd, checked, or found by the sockets', async (context) => {
+test('session variables: from systemd, checked, or found by the socket', async (context) => {
   const device = await standInDevice(context);
   const activeWindow = async (environment: NodeJS.ProcessEnv = {}) =>
-    device.runEntry('activewindow', '', environment).finished;
+    device.runEntry('activewindow', '', environment, { keepOpen: true }).finished;
   const lastEnvironment = async () => (await device.calls()).at(-1)?.environment;
 
-  // Missing: systemd has none and there are no sockets.
+  // Missing: systemd has none and no Hyprland instance has a socket.
   await device.control({ environment: [] });
   let result = await activeWindow();
   assert.equal(result.status, noSession);
-  assert.match(result.stderr, /no graphical session: WAYLAND_DISPLAY not found/);
+  assert.match(result.stderr, /no graphical session: HYPRLAND_INSTANCE_SIGNATURE not found/);
 
   // Values from the caller's environment are not trusted.
   result = await activeWindow({
-    WAYLAND_DISPLAY: 'wayland-9',
-    HYPRLAND_INSTANCE_SIGNATURE: 'inherited',
+    WAYLAND_DISPLAY: 'wayland-1',
+    HYPRLAND_INSTANCE_SIGNATURE: 'stand-in-signature',
   });
   assert.equal(result.status, noSession);
 
@@ -559,37 +567,43 @@ test('session variables: from systemd, checked, or found by the sockets', async 
   result = await activeWindow();
   assert.equal(result.status, noSession);
 
-  // Only one variable from systemd: the other is still missing.
+  // Only the display from systemd: the instance is still missing.
   await device.control({ environment: ['WAYLAND_DISPLAY=wayland-1'] });
   result = await activeWindow();
   assert.equal(result.status, noSession);
   assert.match(result.stderr, /HYPRLAND_INSTANCE_SIGNATURE not found/);
 
-  // Found by the sockets when there is exactly one of each.
+  // Found by its socket when exactly one instance has one; the display is
+  // the one its lock file names.
   await device.control({ environment: [] });
-  await socketAt(context, join(device.runtime, 'wayland-1'));
-  await mkdir(join(device.runtime, 'hypr', 'abc123_1700000000_42'), { recursive: true });
-  await socketAt(context, join(device.runtime, 'hypr', 'abc123_1700000000_42', '.socket.sock'));
+  const instance = join(device.runtime, 'hypr', 'abc123_1700000000_42');
+  await mkdir(instance, { recursive: true });
+  await socketAt(context, join(instance, '.socket.sock'));
+  await writeFile(join(instance, 'hyprland.lock'), '42\nwayland-3\n');
   await socketAt(context, join(device.runtime, 'bus'));
   result = await activeWindow();
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(await lastEnvironment(), {
-    WAYLAND_DISPLAY: 'wayland-1',
+    WAYLAND_DISPLAY: 'wayland-3',
     HYPRLAND_INSTANCE_SIGNATURE: 'abc123_1700000000_42',
     DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(device.runtime, 'bus')}`,
     XDG_RUNTIME_DIR: device.runtime,
   });
 
-  // Two Wayland sockets: no guess.
-  await socketAt(context, join(device.runtime, 'wayland-2'));
-  result = await activeWindow();
-  assert.equal(result.status, noSession);
-  assert.match(result.stderr, /WAYLAND_DISPLAY not found/);
+  // Without a lock file naming its display: no proof, nothing runs.
+  for (const lock of ['', '42\n', '42\nnot-a-display\n']) {
+    await writeFile(join(instance, 'hyprland.lock'), lock);
+    result = await activeWindow();
+    assert.equal(result.status, noSession, JSON.stringify(lock));
+    assert.match(result.stderr, /cannot tell which display belongs to the Hyprland instance/);
+  }
 
-  // A wayland-* file that is not a socket does not count either.
-  await writeFile(join(device.runtime, 'wayland-3'), '');
+  // Two instances with a socket: no guess.
+  await writeFile(join(instance, 'hyprland.lock'), '42\nwayland-3\n');
+  await socketAt(context, join(device.runtime, 'hypr', 'stand-in-signature', '.socket.sock'));
   result = await activeWindow();
   assert.equal(result.status, noSession);
+  assert.match(result.stderr, /HYPRLAND_INSTANCE_SIGNATURE not found/);
 });
 
 test('through a real sshd: the forced command, and nothing else, runs', async (context) => {
@@ -600,7 +614,7 @@ test('through a real sshd: the forced command, and nothing else, runs', async (c
   assert.equal(ready.status, 0, ready.stderr);
   assert.equal(ready.stdout.toString(), 'companion-link ready\n');
 
-  const active = await rig.sshRequest('activewindow').finished;
+  const active = await rig.sshRequest('activewindow', '', true).finished;
   assert.equal(active.status, 0, active.stderr);
   assert.equal(JSON.parse(active.stdout.toString()).title, 'Stand-in window');
 
@@ -616,11 +630,11 @@ test('through a real sshd: the forced command, and nothing else, runs', async (c
   assert.equal(await rig.typed(), `$(touch ${marker})`);
   assert.equal(existsSync(marker), false);
 
-  // `restrict`: no forwarding. A valid reverse forward that the device's
-  // sshd must refuse after authentication; ExitOnForwardFailure turns that
-  // refusal into an exit before the request runs. (Checked against the same
-  // sshd without `restrict` below, so the test cannot pass for another
-  // reason.)
+  // No forwarding (`restrict`, and the Match block's DisableForwarding): a
+  // valid reverse forward is refused by the device's sshd after
+  // authentication ("remote port forwarding failed" can only come from the
+  // authenticated server); ExitOnForwardFailure turns that refusal into an
+  // exit before the request runs.
   const { spawn } = await import('node:child_process');
   const { collect } = await import('../linked-desktop-rig.ts');
   const { freePort } = await import('../remote-fixture.ts');
@@ -643,15 +657,29 @@ test('through a real sshd: the forced command, and nothing else, runs', async (c
     );
     return collect(forward, '').finished;
   };
+  // Through the forward, the device offers nothing but public keys: no
+  // password or keyboard-interactive login for anyone who reaches the port.
+  const password = spawn(
+    rig.ssh,
+    [
+      '-T',
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'PubkeyAuthentication=no',
+      '-o',
+      'PreferredAuthentications=password,keyboard-interactive',
+      '--',
+      'companion-device-test',
+      'activewindow',
+    ],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  const passwordResult = await collect(password, '').finished;
+  assert.equal(passwordResult.status, 255);
+  assert.match(passwordResult.stderr, /Permission denied \(publickey\)/);
+
   const refusedForward = await forwardAttempt();
   assert.equal(refusedForward.status, 255, refusedForward.stderr);
   assert.match(refusedForward.stderr, /remote port forwarding failed/);
-
-  const { readFile, writeFile } = await import('node:fs/promises');
-  const authorizedKeys = join(rig.keys, 'authorized_keys');
-  const line = await readFile(authorizedKeys, 'utf8');
-  await writeFile(authorizedKeys, line.replace('restrict,', ''));
-  const allowedForward = await forwardAttempt();
-  assert.equal(allowedForward.status, 0, allowedForward.stderr);
-  await writeFile(authorizedKeys, line);
 });

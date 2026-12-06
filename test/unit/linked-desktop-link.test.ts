@@ -192,7 +192,7 @@ test('never connected: no screenshot and no typing, at once, with the reason', a
 
 test('lost between calls, then back again', async (context) => {
   const rig = await linkedRig(context);
-  const { link, lines, screen } = await startLink(context, rig);
+  const { link, lines, screen, runtime } = await startLink(context, rig);
   await connected(link);
   await screen.capture(new AbortController().signal);
 
@@ -214,6 +214,14 @@ test('lost between calls, then back again', async (context) => {
   await rig.relay.restore();
   await connected(link);
   assert.ok(lines.at(-1)!.endsWith(': connected'));
+
+  // Only the current connection's socket is left, beside the configuration.
+  const { readdir } = await import('node:fs/promises');
+  const [directory] = (await readdir(runtime)).filter((name) => name.startsWith('companion-link-'));
+  const files = (await readdir(join(runtime, directory))).sort();
+  assert.equal(files.length, 2, files.join(' '));
+  assert.ok(files.includes('config'));
+
   const again = await screen.capture(new AbortController().signal);
   assert.equal(again.window.address, windowAddress);
   assert.equal(await typeOnDevice(link, 'again').result, true);
@@ -311,13 +319,21 @@ test('caller cancellation and the time bounds end every request', async (context
   await connected(link);
 
   // A caller that cancels: rejected with its reason, the request ends.
-  await rig.control({ slowMs: { hyprctl: 3000 } });
+  await rig.control({ slowMs: { hyprctl: 60_000 } });
   const controller = new AbortController();
   const cancelled = timed(link.run('hyprctl', ['-j', 'monitors'], controller.signal));
   await eventually(async () => (await rig.calls()).some((call) => call.program === 'hyprctl'));
   controller.abort(Error('cancelled by the test'));
   const result = await cancelled;
   assert.equal((result.error as Error).message, 'cancelled by the test');
+  // The device stops the query too, long before its own time limit.
+  const stoppedAt = performance.now();
+  await eventually(
+    async () => (await rig.programsRunning()).length === 0,
+    20_000,
+    'hyprctl to end',
+  );
+  assert.ok(performance.now() - stoppedAt < 5000);
 
   // A silent link (bytes held back): the screenshot gives up within the
   // five seconds of capture.ts and says why; typing gives up at its focus
@@ -464,8 +480,11 @@ test('a request never opens a connection of its own', async (context) => {
   // as connected: the request fails instead of connecting by itself.
   const { readdir, rm } = await import('node:fs/promises');
   const [directory] = (await readdir(runtime)).filter((name) => name.startsWith('companion-link-'));
+  // Every socket (named s1, s2, …), not the private configuration.
   for (const name of await readdir(join(runtime, directory))) {
-    await rm(join(runtime, directory, name));
+    if (name !== 'config') {
+      await rm(join(runtime, directory, name));
+    }
   }
   const calls = (await rig.calls()).length;
 
