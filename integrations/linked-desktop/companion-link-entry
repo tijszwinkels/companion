@@ -28,14 +28,22 @@
 #
 # WINDOW is the address of the window the keyboard action is for. Right
 # before typing starts, or before Return, the window in front is checked
-# again here; if it is another one, nothing is typed. For every request the
+# again here; if it is another one, nothing is typed. Nothing is typed
+# either while the screen is locked or while a layer surface with exclusive
+# keyboard interactivity is mapped. Hyprland does not say which surface
+# holds the keyboard, so a layer surface with on-demand interactivity that
+# the user clicked into is NOT caught (README.md, "Known limit: keyboard
+# focus"). wtype runs under a UTF-8 locale of this computer; without one,
+# only ASCII text is typed. For every request the
 # server keeps the input open until the answer: if it ends earlier (the
 # server gave up, or the link dropped), the program is stopped, or not
 # started at all. Every program runs with a time limit.
 #
 # Exit status: the program's (255 becomes 1: ssh uses 255 for its own
 # failures; 124 means its time limit), 64 for a refused request or value,
-# 65 when the window in front is not WINDOW, 69 when no graphical session is
+# 65 when nothing was typed because of the window in front, the keyboard
+# (locked, an exclusive layer, cannot tell) or a missing UTF-8 locale, 69
+# when no graphical session is
 # found, 75 when a program was stopped (or not started) because the input
 # ended early.
 #
@@ -150,7 +158,92 @@ window_in_front() {
   return 1
 }
 
-# The keyboard action may go ahead only into WINDOW (read from the input).
+# Run a query program watched (run_watched) and print its output; returns
+# the stopped status when the input ended, 1 when it failed, 0 otherwise.
+query_output() {
+  local output
+  local status
+  output=$(run_watched "$query_seconds" "$@")
+  status=$?
+  if ((status == stopped_status)); then
+    return "$stopped_status"
+  fi
+  if ((status != 0)); then
+    return 1
+  fi
+  printf '%s' "$output"
+}
+
+# The Lua code that lists mapped layer surfaces with exclusive keyboard
+# interactivity (wlr-layer-shell: 0 none, 1 exclusive, 2 on demand), as
+# "COUNT:NAMESPACE,…". A fixed string; nothing from the request is in it.
+readonly exclusive_layers_lua='local names = {} for _, layer in ipairs(hl.get_layers()) do if layer.mapped and layer.interactivity == 1 then names[#names + 1] = layer.namespace end end return #names .. ":" .. table.concat(names, ",")'
+
+# Where the keyboard may NOT be. Hyprland (0.56) does not tell which
+# surface holds the keyboard: `activewindow` stays the same window when a
+# layer surface (a sidebar, a launcher, a notification) takes the keyboard.
+# Two cases are known for certain, and refused:
+#   - the session is locked: the lock screen holds the keyboard;
+#   - a mapped layer surface with exclusive keyboard interactivity: Hyprland
+#     gives it the keyboard and does not let focus move away.
+# Not caught: a layer surface with on-demand keyboard interactivity that the
+# user clicked into (README.md, "Known limit: keyboard focus").
+check_keyboard_not_taken() {
+  local output
+  local status
+  output=$(query_output hyprctl -j locked)
+  status=$?
+  if ((status == stopped_status)); then
+    exit "$stopped_status"
+  fi
+  if ((status != 0)) || [[ ! $output =~ \"locked\":[[:space:]]*(true|false) ]]; then
+    printf 'companion-link: not typed: cannot tell whether the screen is locked\n' >&2
+    exit "$other_window_status"
+  fi
+  if [[ ${BASH_REMATCH[1]} == true ]]; then
+    printf 'companion-link: not typed: the screen is locked\n' >&2
+    exit "$other_window_status"
+  fi
+
+  output=$(query_output hyprctl repl "$exclusive_layers_lua")
+  status=$?
+  if ((status == stopped_status)); then
+    exit "$stopped_status"
+  fi
+  local first=${output%%$'\n'*}
+  if ((status != 0)) || [[ ! $first =~ ^([0-9]{1,4}):(.*)$ ]]; then
+    printf 'companion-link: not typed: cannot tell whether a layer surface holds the keyboard (Hyprland with the Lua configuration is required)\n' >&2
+    exit "$other_window_status"
+  fi
+  if ((BASH_REMATCH[1] > 0)); then
+    # Namespaces come from other programs: shown with plain characters only.
+    local names=${BASH_REMATCH[2]//[^A-Za-z0-9._,-]/?}
+    printf 'companion-link: not typed: the keyboard is in a layer surface (%s)\n' "${names:0:120}" >&2
+    exit "$other_window_status"
+  fi
+}
+
+# A UTF-8 locale that exists on this computer, for wtype: it reads its text
+# through the C library, which decodes nothing but ASCII under the C
+# locale this script uses for its own checks. Prints nothing when there is
+# none.
+utf8_locale() {
+  local name
+  local fallback=''
+  while IFS= read -r name; do
+    if [[ $name =~ ^C\.(utf8|UTF-8)$ ]]; then
+      printf '%s' "$name"
+      return
+    fi
+    if [[ -z $fallback && $name =~ ^[A-Za-z_]+\.(utf8|UTF-8)$ ]]; then
+      fallback=$name
+    fi
+  done < <(timeout 3 locale -a 2>/dev/null)
+  printf '%s' "$fallback"
+}
+
+# The keyboard action may go ahead only into WINDOW (read from the input),
+# and only when the keyboard is not known to be elsewhere.
 check_window_in_front() {
   local expected=$1
   local current
@@ -168,6 +261,7 @@ check_window_in_front() {
     printf 'companion-link: not typed: another window is in front\n' >&2
     exit "$other_window_status"
   fi
+  check_keyboard_not_taken
 }
 
 # Run a desktop program while watching the input. It is stopped when the
@@ -407,9 +501,20 @@ case "$request" in
       refuse "the text is not valid UTF-8"
     fi
 
+    # wtype reads its text under a UTF-8 locale. Without one on this
+    # computer, only ASCII text can be typed.
+    locale_name=$(utf8_locale)
+    if [[ -z $locale_name ]]; then
+      if [[ $text == *[$'\x80'-$'\xff']* ]]; then
+        printf 'companion-link: not typed: this computer has no UTF-8 locale (install one, for example C.UTF-8) for text beyond ASCII\n' >&2
+        exit "$other_window_status"
+      fi
+      locale_name=C
+    fi
+
     # Typing takes about 5 ms a character; allow four times that.
     check_window_in_front "$window"
-    run_watched "$((query_seconds + header / 50))" wtype -d 1 -- "$text"
+    run_watched "$((query_seconds + header / 50))" env LC_ALL="$locale_name" wtype -d 1 -- "$text"
     ;;
 esac
 

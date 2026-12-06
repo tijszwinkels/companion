@@ -109,6 +109,23 @@ effective_ssh() {
   fi
 }
 
+# Whether a Host block of the ssh configuration names HOST: ssh -G prints
+# defaults for any name, so compare with a name no configuration names.
+require_entry() {
+  local name=$1
+  local probe="companion-link-check-no-such-entry-$$"
+  local mine
+  local unnamed
+  mine=$(effective_ssh "$name")
+  unnamed=$(effective_ssh "$probe")
+  if [[ $mine == "${unnamed//$probe/$name}" ]]; then
+    fail 'Host entry' "no Host block in your ssh configuration names $name; add the $name entry (see the guide)"
+    printf '%d requirement(s) not met.\n' "$failures"
+    exit 1
+  fi
+  ok "Host entry $name"
+}
+
 # A file only its owner (USER or root) can change; with MODE_MASK bits off.
 check_file() {
   local label=$1
@@ -162,6 +179,35 @@ case "$role" in
         ok "forcecommand $force"
       else
         fail forcecommand "it is \"${force:-not set}\"; set \`ForceCommand $home/.local/bin/companion-link-entry\`"
+      fi
+    done
+
+    # Which wtype the entry script will run: the first on the PATH that the
+    # ForceCommand sets, else on the SSH server's usual default PATH (not
+    # your login shell's: a wtype in your own bin directory is not used).
+    if [[ $force =~ (^|[[:space:]])PATH=([^[:space:]]+) ]]; then
+      search=${BASH_REMATCH[2]}
+      origin='the PATH set in ForceCommand'
+    else
+      search=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      origin="the SSH server's usual default PATH"
+    fi
+    found=''
+    IFS=: read -r -a directories <<<"$search"
+    for directory in "${directories[@]}"; do
+      if [[ -x $directory/wtype ]]; then
+        found=$directory/wtype
+        break
+      fi
+    done
+    if [[ -n $found ]]; then
+      ok "wtype $found (from $origin)"
+    else
+      fail wtype "no wtype on $origin ($search); install wtype, or put its directory in ForceCommand: \`ForceCommand PATH=DIR:/usr/local/bin:/usr/bin exec $home/.local/bin/companion-link-entry\`"
+    fi
+    for own in "$home/.local/bin/wtype" "$home/bin/wtype"; do
+      if [[ -x $own && $own != "$found" ]]; then
+        printf 'note  %s will not be used; to use it, put %s first in the PATH of ForceCommand\n' "$own" "${own%/wtype}"
       fi
     done
 
@@ -245,6 +291,7 @@ case "$role" in
   listener)
     host=${host:-companion-device}
     printf -- '-- the Host entry %s of the listener\n' "$host"
+    require_entry "$host"
     settings=$(effective_ssh "$host")
     name=$(value_of hostname <<<"$settings")
     case "$name" in
@@ -291,6 +338,7 @@ case "$role" in
   device-client)
     host=${host:-companion-server}
     printf -- '-- the Host entry %s of the service\n' "$host"
+    require_entry "$host"
     settings=$(effective_ssh "$host")
     expect "$settings" forwardagent no 'ForwardAgent no'
     expect "$settings" forwardx11 no 'ForwardX11 no'

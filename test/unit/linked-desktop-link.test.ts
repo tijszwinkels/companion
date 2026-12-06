@@ -150,15 +150,17 @@ test('connected: screenshot and typing run on the device; hostile text stays tex
     .map((call) => call.program)
     .filter((name) => name !== 'systemctl');
   // The screenshot: window, monitors, grim, window. Each keyboard action:
-  // the listener's focus check, then the device's own check and wtype.
+  // the listener's focus check, then the device's own checks (the window
+  // in front, a locked session, an exclusive layer surface) and wtype.
+  const keyboardAction = ['hyprctl', 'hyprctl', 'hyprctl', 'hyprctl', 'wtype'];
   assert.deepEqual(programs, [
     'hyprctl',
     'hyprctl',
     'grim',
     'hyprctl',
-    ...['hyprctl', 'hyprctl', 'wtype'],
-    ...['hyprctl', 'hyprctl', 'wtype'],
-    ...['hyprctl', 'hyprctl', 'wtype'],
+    ...keyboardAction,
+    ...keyboardAction,
+    ...keyboardAction,
   ]);
 });
 

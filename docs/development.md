@@ -351,8 +351,10 @@ end of speech and types "insert …"/"enter …" on another computer, the
 device, through one SSH connection the device holds to the server
 ([rule and failure cases](../src/desktop/README.md#linked-desktop),
 [device setup](../integrations/linked-desktop/README.md)). It is
-experimental: verified against a stand-in device only, never a real
-Hyprland desktop, and it **does not check that the listening browser and
+experimental: the device's side was tried on a real Hyprland 0.56 desktop
+through `ssh localhost`, the listener's link code only against a stand-in
+device; it cannot tell which surface holds the keyboard (see the guide's
+known limit), and it **does not check that the listening browser and
 the linked device are the same machine** (one link; speech from any paired
 browser types on the linked device). Binding the two is a later step.
 

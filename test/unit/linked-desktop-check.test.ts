@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -73,10 +73,15 @@ test('device: the SSH server for the forward, the entry script and the key file'
   const keyLine = `restrict,from="127.0.0.1,::1",command="${entry}" ssh-ed25519 AAAAC3Nz test\n`;
   await writeFile(keys, keyLine, { mode: 0o600 });
 
+  // A wtype in a directory of its own, named by PATH in the ForceCommand,
+  // as the guide shows for the patched wtype.
+  const programs = join(directory, 'wtype-dir');
+  await mkdir(programs);
+  await writeFile(join(programs, 'wtype'), '#!/bin/sh\n', { mode: 0o755 });
   const guide = (await guideBlock('Match Address 127.0.0.1,::1')).map((line) =>
     line
       .replace(/^(\s*AllowUsers) you$/, `$1 ${user}`)
-      .replace(/^(\s*ForceCommand) .*$/, `$1 ${entry}`),
+      .replace(/^(\s*ForceCommand) .*$/, `$1 PATH=${programs}:/usr/bin exec ${entry}`),
   );
   const config = join(directory, 'sshd_config');
   const build = async (block: string[]) => {
@@ -111,8 +116,22 @@ test('device: the SSH server for the forward, the entry script and the key file'
     ['ForceCommand', 'internal-sftp', 'forcecommand'],
   ]);
 
-  // The files around it.
+  // Which wtype the entry script will use, and none at all.
   const args = await build(guide);
+  assert.match(
+    (await runCheck(args)).output,
+    new RegExp(`^ok {4}wtype ${programs}/wtype \\(from the PATH set in ForceCommand\\)$`, 'm'),
+  );
+  const empty = join(directory, 'no-wtype');
+  await mkdir(empty);
+  const noWtype = await runCheck(
+    await build(replaceSetting(guide, 'ForceCommand', `PATH=${empty} exec ${entry}`)),
+  );
+  assert.equal(noWtype.status, 1);
+  assert.match(noWtype.output, /^FAIL {2}wtype: no wtype on the PATH set in ForceCommand/m);
+  await build(guide);
+
+  // The files around it.
   await chmod(entry, 0o777);
   assert.match((await runCheck(args)).output, /^FAIL {2}entry script: .* has mode 777/m);
   await chmod(entry, 0o644);
@@ -263,4 +282,25 @@ test('the check changes nothing and refuses unknown roles', async () => {
   const unknown = await runCheck(['laptop']);
   assert.equal(unknown.status, 2);
   assert.match(unknown.output, /usage: companion-link-check/);
+});
+
+test('a Host entry that does not exist is reported, not taken for defaults', async (context) => {
+  const directory = await temporary(context);
+  const config = join(directory, 'ssh_config');
+  // An ssh configuration with some other entry, and a Host * block that
+  // applies to every name: still no entry for the link.
+  await writeFile(
+    config,
+    'Host *\n    ServerAliveInterval 30\n\nHost elsewhere\n    HostName 192.0.2.4\n',
+  );
+
+  for (const role of ['device-client', 'listener']) {
+    const result = await runCheck([role, '--ssh-config', config]);
+    assert.equal(result.status, 1, `${role}:\n${result.output}`);
+    assert.match(
+      result.output,
+      /^FAIL {2}Host entry: no Host block in your ssh configuration names/m,
+    );
+    assert.doesNotMatch(result.output, /All requirements met/);
+  }
 });

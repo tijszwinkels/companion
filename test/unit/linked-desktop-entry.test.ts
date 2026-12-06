@@ -8,6 +8,7 @@
 // through a real sshd with the forced command, as on a device.
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
@@ -27,6 +28,16 @@ const refused = 64;
 const otherWindow = 65;
 const noSession = 69;
 const stopped = 75;
+
+/** The Lua code the entry script sends with `hyprctl repl` (fixed). */
+const exclusiveLayersLua =
+  'local names = {} for _, layer in ipairs(hl.get_layers()) do if layer.mapped and layer.interactivity == 1 then names[#names + 1] = layer.namespace end end return #names .. ":" .. table.concat(names, ",")';
+
+/** The UTF-8 locale this machine has, as the entry script picks it. */
+const utf8Locale = (() => {
+  const names = execFileSync('locale', ['-a'], { encoding: 'utf8' }).split('\n');
+  return names.find((name) => /^C\.(utf8|UTF-8)$/.test(name)) ?? '';
+})();
 
 /** The stand-in's window in front (test/fixtures/linked-device/stand-in.mjs). */
 const window = '0x5a5a5a5a';
@@ -104,10 +115,16 @@ test('accepted requests run exactly their program, with the session variables', 
       ['hyprctl', ['-j', 'activewindow']],
       ['hyprctl', ['-j', 'monitors']],
       ['grim', ['-t', 'png', '-s', '0.5', '-g', '-10,20 640x480', '-']],
-      // Each keyboard action checks the window in front first.
+      // Each keyboard action first checks the window in front, then that
+      // the keyboard is not known to be elsewhere (a locked session, a
+      // layer surface with exclusive keyboard interactivity).
       ['hyprctl', ['-j', 'activewindow']],
+      ['hyprctl', ['-j', 'locked']],
+      ['hyprctl', ['repl', exclusiveLayersLua]],
       ['wtype', ['-d', '1', '--', 'Hello, wörld 👋']],
       ['hyprctl', ['-j', 'activewindow']],
+      ['hyprctl', ['-j', 'locked']],
+      ['hyprctl', ['repl', exclusiveLayersLua]],
       ['wtype', ['-k', 'Return']],
     ],
   );
@@ -116,7 +133,11 @@ test('accepted requests run exactly their program, with the session variables', 
   for (const call of desktopCalls) {
     // Nothing reaches a program on its standard input.
     assert.equal(call.inputIsNull, true, call.program);
+    // wtype reads its text under a UTF-8 locale; everything else runs under
+    // the script's own C locale.
+    const typing = call.program === 'wtype' && call.args[0] === '-d';
     assert.deepEqual(call.environment, {
+      LC_ALL: typing ? utf8Locale : 'C',
       WAYLAND_DISPLAY: 'wayland-1',
       HYPRLAND_INSTANCE_SIGNATURE: 'stand-in-signature',
       DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
@@ -363,6 +384,93 @@ test('typing and Return go only into the window named', async (context) => {
     [],
   );
   assert.equal(await device.typed(), '');
+});
+
+test('typing and Return are refused while the keyboard is known to be elsewhere', async (context) => {
+  const device = await standInDevice(context);
+
+  // A locked session: the lock screen holds the keyboard.
+  await device.control({ locked: true });
+  let result = await typeText(device, 'locked away');
+  assert.equal(result.status, otherWindow, result.stderr);
+  assert.match(result.stderr, /not typed: the screen is locked/);
+  result = await pressReturn(device);
+  assert.equal(result.status, otherWindow);
+
+  // A layer surface with exclusive keyboard interactivity (a launcher, a
+  // lock screen that is a layer): it holds the keyboard. Its name from
+  // another program is shown with plain characters only.
+  await device.control({ exclusiveLayers: ['launcher', 'evil\u001b[31m$(id)'] });
+  result = await typeText(device, 'not into the launcher');
+  assert.equal(result.status, otherWindow, result.stderr);
+  assert.match(
+    result.stderr,
+    /not typed: the keyboard is in a layer surface \(launcher,evil\?\?31m\?\?id\?\)/,
+  );
+  result = await pressReturn(device);
+  assert.equal(result.status, otherWindow);
+
+  // Without Hyprland's Lua configuration the layers cannot be checked:
+  // refused rather than guessed.
+  await device.control({ lua: false });
+  result = await typeText(device, 'unknown');
+  assert.equal(result.status, otherWindow, result.stderr);
+  assert.match(result.stderr, /cannot tell whether a layer surface holds the keyboard/);
+
+  assert.deepEqual(
+    (await desktopCalls(device)).filter((call) => call.program === 'wtype'),
+    [],
+  );
+  assert.equal(await device.typed(), '');
+
+  // Nothing known elsewhere: typed. (A layer surface with on-demand keyboard
+  // interactivity that holds the keyboard cannot be seen: known limit.)
+  await device.control({});
+  result = await typeText(device, 'typed');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(await device.typed(), 'typed');
+});
+
+test('without a UTF-8 locale on the device, only ASCII text is typed', async (context) => {
+  const device = await standInDevice(context);
+  const { writeFile: write } = await import('node:fs/promises');
+  // A device whose `locale -a` lists no UTF-8 locale.
+  await write(join(device.programs, 'locale'), "#!/bin/sh\nprintf 'C\\nPOSIX\\n'\n", {
+    mode: 0o755,
+  });
+
+  let result = await typeText(device, 'Grüße');
+  assert.equal(result.status, otherWindow, result.stderr);
+  assert.match(result.stderr, /no UTF-8 locale \(install one, for example C\.UTF-8\)/);
+  assert.equal(await device.typed(), '');
+
+  result = await typeText(device, 'plain ascii');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(await device.typed(), 'plain ascii');
+  const call = (await device.calls()).filter((entry) => entry.program === 'wtype').at(-1);
+  assert.equal(call?.environment.LC_ALL, 'C');
+});
+
+test('text beyond ASCII is typed under a UTF-8 locale, as the real wtype needs', async (context) => {
+  const device = await standInDevice(context);
+  for (const text of ['ü é ë', 'Grüße, 中文', '👋🏽']) {
+    const result = await typeText(device, text);
+    assert.equal(result.status, 0, `${text}: ${result.stderr}`);
+  }
+  assert.equal(await device.typed(), 'ü é ë' + 'Grüße, 中文' + '👋🏽');
+
+  // The stand-in fails like the real wtype under the C locale.
+  const { execFile } = await import('node:child_process');
+  const failed = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
+    execFile(
+      join(device.programs, 'wtype'),
+      ['-d', '1', '--', 'ü'],
+      { env: { PATH: device.path, LC_ALL: 'C' } },
+      (error, _stdout, stderr) => resolve({ code: error ? (error.code as number) : 0, stderr }),
+    );
+  });
+  assert.equal(failed.code, 1);
+  assert.match(failed.stderr, /Failed to deencode input argv/);
 });
 
 test('every program on the device has a time limit', async (context) => {
@@ -646,6 +754,7 @@ test('session variables: from systemd, checked, or found by the socket', async (
   result = await activeWindow();
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(await lastEnvironment(), {
+    LC_ALL: 'C',
     WAYLAND_DISPLAY: 'wayland-3',
     HYPRLAND_INSTANCE_SIGNATURE: 'abc123_1700000000_42',
     DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(device.runtime, 'bus')}`,

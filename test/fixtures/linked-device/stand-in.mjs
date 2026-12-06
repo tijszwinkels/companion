@@ -19,6 +19,13 @@
 //   status       { program: number } exit status for `fail`
 //   typeDelayMs  milliseconds between typed characters (wtype)
 //   environment  the lines `systemctl --user show-environment` prints
+//   locked       whether `hyprctl -j locked` reports a locked session
+//   exclusiveLayers  namespaces of mapped layers with exclusive keyboard
+//                interactivity (`hyprctl repl …`, as Hyprland's Lua answers)
+//   lua          false: `hyprctl repl` answers as without the Lua config
+//
+// Like the real wtype, the stand-in fails to read text beyond ASCII under a
+// locale that is not UTF-8 ("Failed to deencode input argv", status 1).
 //
 // wtype "types" by appending each character to DEVICE_DIRECTORY/typed.txt as
 // it goes, so a test can see how much was typed before it was stopped;
@@ -96,11 +103,18 @@ function png(width, height) {
   ]);
 }
 
+/** Whether the effective character locale is UTF-8 (LC_ALL, LC_CTYPE, LANG). */
+function utf8Locale() {
+  const name = process.env.LC_ALL || process.env.LC_CTYPE || process.env.LANG || 'C';
+  return /utf-?8/i.test(name);
+}
+
 log({
   program,
   args,
   inputIsNull: inputIsNull(),
   environment: {
+    LC_ALL: process.env.LC_ALL,
     WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY,
     HYPRLAND_INSTANCE_SIGNATURE: process.env.HYPRLAND_INSTANCE_SIGNATURE,
     DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
@@ -129,6 +143,15 @@ if (program === 'systemctl') {
     'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus',
   ];
   process.stdout.write(lines.map((line) => line + '\n').join(''));
+} else if (program === 'hyprctl' && args[0] === '-j' && args[1] === 'locked') {
+  process.stdout.write(`\n{\n    "locked": ${settings.locked === true}\n}\n`);
+} else if (program === 'hyprctl' && args[0] === 'repl') {
+  if (settings.lua === false) {
+    process.stdout.write('eval is only supported with the lua config manager\n');
+  } else {
+    const names = settings.exclusiveLayers ?? [];
+    process.stdout.write(`${names.length}:${names.join(',')}\n`);
+  }
 } else if (program === 'hyprctl' && args[1] === 'activewindow') {
   // Pretty-printed with four spaces and the address first, as hyprctl does.
   process.stdout.write(JSON.stringify(settings.window ?? defaultWindow, null, 4));
@@ -142,6 +165,11 @@ if (program === 'systemctl') {
   process.stdout.write(png(width, height));
 } else if (program === 'wtype' && args[0] === '-k') {
   appendFileSync(join(directory, 'typed.txt'), '⏎');
+} else if (program === 'wtype' && !utf8Locale() && /[^\u0000-\u007f]/.test(args.join(''))) {
+  // The real wtype decodes its argument with the C library's locale.
+  process.stderr.write('Failed to deencode input argv\n');
+  log({ program, finished: true, pid: process.pid, status: 1 });
+  process.exit(1);
 } else if (program === 'wtype') {
   const text = args[args.indexOf('--') + 1];
   const typed = join(directory, 'typed.txt');

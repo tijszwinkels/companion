@@ -8,11 +8,14 @@ other computer is the **device**, for example your laptop. Everything else
 works as without a desktop: you listen through a paired browser ("Listen
 here"), and conversations, widgets and agents run on the server.
 
-**Experimental.** It has been tested against a stand-in device only, never
-against a real Hyprland desktop. It does **not** check that the browser you
-speak into and the linked device are the same computer: there is one link,
-and speech from any paired browser takes its screenshot from, and types on,
-the linked device. Binding a browser to its device is a later step.
+**Experimental.** The device's side (the entry script, its requests and the
+service file) has been tried on a real Hyprland 0.56 desktop through `ssh
+localhost`; the listener's own link code has run against a stand-in device
+only. It does **not** check that the browser you speak into and the linked
+device are the same computer: there is one link, and speech from any paired
+browser takes its screenshot from, and types on, the linked device. Binding
+a browser to its device is a later step. It also cannot tell for certain
+where your keyboard is: see [the known limit](#known-limit-keyboard-focus).
 
 The rule (what you see in each case, connected and not connected) is in the
 [desktop protocol](../../src/desktop/README.md#linked-desktop).
@@ -99,11 +102,14 @@ the device.
 
 On the device:
 
-- Hyprland, `grim` and `wtype`. Companion's [patched wtype](../wtype/README.md) avoids a
-  known punctuation fault; see below for how to use it.
-- `bash` 5.1 or later, coreutils (`head`, `timeout`, `sleep`), `setsid`
-  (util-linux), `awk` and
-  `iconv`.
+- Hyprland with the Lua configuration (tried with 0.56), `grim` and
+  `wtype`. To use Companion's [patched wtype](../wtype/README.md), see
+  [using another wtype](#using-another-wtype).
+- A UTF-8 locale (`locale -a` lists `C.utf8`, `C.UTF-8` or another
+  `….utf8`): wtype needs one for any text beyond ASCII. Without one, only
+  ASCII text is typed and other text is refused with that reason.
+- `bash` 5.1 or later, coreutils (`head`, `timeout`, `sleep`, `env`),
+  `setsid` (util-linux), `awk`, `iconv` and `locale`.
 - An OpenSSH server. It may listen on loopback only
   (`ListenAddress 127.0.0.1` and `ListenAddress ::1` in `/etc/ssh/sshd_config`).
 - A systemd user session started with the graphical session
@@ -112,6 +118,47 @@ On the device:
 On the server: Companion started with `--headless` (see
 [running without a desktop](../../src/desktop/README.md#running-without-a-desktop)),
 an OpenSSH server, and the `ssh` client.
+
+## Known limit: keyboard focus
+
+Before typing and before Return, the device checks that the window the text
+is for is Hyprland's _active window_. That is not the same as having the
+keyboard. When you click into a layer-shell surface that takes the keyboard
+on demand (Companion's own sidebar, many launchers, some notifications),
+the keyboard goes there and the active window stays the same. Hyprland 0.56
+does not report which surface has the keyboard: no `hyprctl` request, no
+field of the Lua objects (`hl.get_active_window`, `hl.get_layers`, …), no
+Lua event and no IPC event carries it (checked in Hyprland's source).
+
+So the device refuses only where it can know:
+
+- **the screen is locked** (`hyprctl -j locked`): "not typed: the screen is
+  locked";
+- **a layer surface with exclusive keyboard interactivity is mapped** (read
+  from `hl.get_layers()` through `hyprctl repl`): Hyprland gives such a
+  surface the keyboard and does not let focus move away. "not typed: the
+  keyboard is in a layer surface (its name)". This needs Hyprland's Lua
+  configuration; without it the device refuses to type, with that reason.
+
+**Not caught:** a layer surface with _on-demand_ keyboard interactivity that
+you clicked into, or that took the keyboard when it opened. Then the text,
+and Return for "enter …", go into that surface. Before speaking "insert …"
+or "enter …", click into the window you mean. Companion's listener typing on
+a local desktop uses the same active-window check and has the same limit.
+
+## Using another wtype
+
+Over SSH the entry script runs with the SSH server's own `PATH`, not your
+login shell's, so it finds `/usr/bin/wtype` even when your own
+`~/.local/bin/wtype` comes first in a terminal. To use another wtype (for
+example Companion's [patched wtype](../wtype/README.md)), put its directory
+first in the `PATH` of the `ForceCommand` line of step 2:
+
+```text
+    ForceCommand PATH=/home/you/wtype:/usr/local/bin:/usr/bin exec /home/you/.local/bin/companion-link-entry
+```
+
+`companion-link-check device` says which wtype the entry script will use.
 
 ## Supported configuration
 
@@ -129,6 +176,9 @@ set-up outside this list is not supported: the check says what to change.
 - every connection runs the entry script (`ForceCommand`);
 - no forwarding, no terminal, no `~/.ssh/rc`, no client environment
   variables (`AcceptEnv` names one that nobody sends).
+
+**The device's desktop**: Hyprland with the Lua configuration, and a UTF-8
+locale (see Requirements).
 
 **The device's files**: the entry script belongs to you (or root) and only
 its owner can change it; the key file is readable by you alone, and each
@@ -253,9 +303,7 @@ chmod 600 ~/.ssh/companion-link_authorized_keys
 only from the device's own loopback, which is where the forward arrives;
 `command=` runs the entry script whatever the server asks for (the
 `ForceCommand` of the `Match` block does the same once more). To use the
-patched `wtype`, put its directory first in the script's `PATH`, in the
-`ForceCommand` line (it is the one that runs):
-`ForceCommand PATH=/home/you/wtype:/usr/local/bin:/usr/bin exec /home/you/.local/bin/companion-link-entry`.
+patched `wtype`, see [using another wtype](#using-another-wtype).
 
 **3. On the device: a key for the outgoing connection, and a Host entry.**
 

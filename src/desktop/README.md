@@ -1194,12 +1194,24 @@ the device, switching access off and removing it are described in the
 [linked desktop guide](../../integrations/linked-desktop/README.md).
 Without the option nothing changes.
 
-**Experimental.** Verified against a stand-in device only (stand-in
-`hyprctl`, `grim` and `wtype` behind a real OpenSSH server), never against
-a real Hyprland desktop. It **does not check that the listening browser and
-the linked device are the same machine**: there is one link, and speech
-from any paired browser takes its screenshot from, and types on, the linked
-device. Binding a browser to its device is a later step.
+**Experimental.** The device's side (entry script, requests, service file)
+has been tried on a real Hyprland 0.56 desktop through `ssh localhost`; the
+listener's link code has run against a stand-in device only (stand-in
+`hyprctl`, `grim` and `wtype` behind a real OpenSSH server). It **does not
+check that the listening browser and the linked device are the same
+machine**: there is one link, and speech from any paired browser takes its
+screenshot from, and types on, the linked device. Binding a browser to its
+device is a later step.
+
+**Known limit: keyboard focus.** Before typing and Return the device checks
+the _active window_, the screen lock and layer surfaces with exclusive
+keyboard interactivity. Hyprland does not report which surface holds the
+keyboard, so a layer surface with on-demand keyboard interactivity that the
+user clicked into (Companion's own sidebar, a launcher) still receives the
+text. Details and the reasoning are in the
+[guide](../../integrations/linked-desktop/README.md#known-limit-keyboard-focus).
+The listener's local typing with a desktop uses the same active-window
+check and has the same limit.
 
 **Supported configuration.** The link relies on a short list of SSH settings
 on the device and the server (both SSH servers and both Host entries),

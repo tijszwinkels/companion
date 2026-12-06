@@ -87,7 +87,11 @@ async function main(): Promise<void> {
   const programs = (await rig.calls())
     .slice(calls)
     .filter((call) => call.program !== 'systemctl')
-    .map((call) => `${call.program} ${call.args.join(' ')}`);
+    .map((call) => {
+      // The Lua line of the keyboard check is long: show its start.
+      const line = `${call.program} ${call.args.join(' ')}`;
+      return line.length > 72 ? `${line.slice(0, 72)}…` : line;
+    });
   detail('On the device, through the link:');
   for (const program of programs) {
     detail(`  ${program}`);
