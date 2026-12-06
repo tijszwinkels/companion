@@ -567,23 +567,99 @@ test('a Return ended by the listener itself is still reported as perhaps pressed
     lines.join('\n'),
   );
 
-  // A Return the device refused (another window in front) is not "perhaps".
-  lines.length = 0;
-  const refused = {
-    runFor: () => async (file: string, args: string[]) => {
-      if (file === 'hyprctl') {
-        return Buffer.from(windowJson);
-      }
-      if (args[0] === '-k') {
-        throw new LinkedDeviceError('wtype on the linked device: another window is in front');
-      }
-      return Buffer.alloc(0);
-    },
-  } as unknown as DesktopLink;
-  const refusedEnter = new TypingThroughLink(new EnterTextToApplication(log), true, refused, log);
-  await assert.rejects(
-    refusedEnter.process({ ...frame, utterance: 'go' }, signal()),
-    DeliveryInterruptedError,
+  // A Return the device refused before the keystroke (another window in
+  // front, status 65) is not "perhaps"; a wtype that failed or was stopped
+  // (status 1, 124, 75) may have pressed it already.
+  for (const [status, perhaps] of [
+    [65, false],
+    [64, false],
+    [69, false],
+    [1, true],
+    [124, true],
+    [75, true],
+  ] as const) {
+    lines.length = 0;
+    const device = {
+      runFor: () => async (file: string, args: string[]) => {
+        if (file === 'hyprctl') {
+          return Buffer.from(windowJson);
+        }
+        if (args[0] === '-k') {
+          const failure = new LinkedDeviceError(`wtype on the linked device: status ${status}`);
+          failure.status = status;
+          throw failure;
+        }
+        return Buffer.alloc(0);
+      },
+    } as unknown as DesktopLink;
+    const deviceEnter = new TypingThroughLink(new EnterTextToApplication(log), true, device, log);
+    await assert.rejects(
+      deviceEnter.process({ ...frame, utterance: 'go' }, signal()),
+      DeliveryInterruptedError,
+    );
+    assert.equal(
+      lines.some((line) => /Return may already/.test(line)),
+      perhaps,
+      `status ${status}: ${lines.join(' / ')}`,
+    );
+  }
+});
+
+test('the private configuration keeps the host-key policy and refuses unclear trust files', async (context) => {
+  const resolved = (lines: string[]) => lines.join('\n') + '\n';
+  const base = ['hostname 127.0.0.1', 'port 22022'];
+
+  // A policy that accepts only host certificates is kept, word for word.
+  const strict = checkResolvedConfiguration(
+    'd',
+    resolved([
+      ...base,
+      'hostkeyalgorithms ssh-ed25519-cert-v01@openssh.com',
+      'casignaturealgorithms ssh-ed25519',
+    ]),
   );
-  assert.ok(!lines.some((line) => /Return may already/.test(line)), lines.join('\n'));
+  const text = privateConfiguration('d', strict);
+  assert.match(text, /^ {2}HostKeyAlgorithms ssh-ed25519-cert-v01@openssh\.com$/m);
+  assert.match(text, /^ {2}CASignatureAlgorithms ssh-ed25519$/m);
+
+  // `none` (no global known-hosts file) is OpenSSH's own word, kept.
+  const dedicated = checkResolvedConfiguration(
+    'd',
+    resolved([
+      ...base,
+      'userknownhostsfile /home/you/.ssh/device_key',
+      'globalknownhostsfile none',
+    ]),
+  );
+  assert.match(privateConfiguration('d', dedicated), /^ {2}GlobalKnownHostsFile none$/m);
+
+  // A % would be expanded a second time when the copy is read.
+  for (const line of [
+    'userknownhostsfile /keys/%n',
+    'globalknownhostsfile /etc/ssh/%h',
+    'revokedhostkeys /keys/%n',
+  ]) {
+    assert.throws(
+      () => checkResolvedConfiguration('d', resolved([...base, line])),
+      /cannot be told apart/,
+      line,
+    );
+  }
+
+  // One quoted path with a space, printed like two: refused when the joined
+  // path is a file that exists.
+  const { mkdtemp, mkdir, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const directory = await mkdtemp(join(tmpdir(), 'companion-linked-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  // The path "…/example/keys /archive": a directory "keys " (with its
+  // space) holding the file "archive".
+  await mkdir(join(directory, 'example', 'keys '), { recursive: true });
+  await writeFile(join(directory, 'example', 'keys ', 'archive'), '');
+  const split = `userknownhostsfile ${join(directory, 'example', 'keys')} /archive`;
+  assert.throws(
+    () => checkResolvedConfiguration('d', resolved([...base, split])),
+    /cannot be told apart/,
+  );
 });

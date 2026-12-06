@@ -181,14 +181,18 @@ run_watched() {
   shift
 
   # The input may already have ended (the server cancelled, for example
-  # while the window was being checked): then nothing is started at all. `read -t 0` reads
-  # nothing; it only says whether input or its end is waiting.
+  # while the window was being checked): then nothing is started at all.
+  # `read -t 0` reads nothing; it only says whether input or its end is
+  # waiting.
   if read -r -t 0; then
     printf 'companion-link: stopped: the server went away\n' >&2
     exit "$stopped_status"
   fi
 
-  "$@" </dev/null &
+  # In a session and process group of its own (setsid execs the program in
+  # place, so its process number is the group's): stopping the group also
+  # stops anything the program started, for example a wrapper's child.
+  setsid "$@" </dev/null &
   local program=$!
   exec 3<&0
   head -c 1 <&3 >/dev/null &
@@ -202,19 +206,22 @@ run_watched() {
   local status=$?
 
   if [[ $finished == "$program" ]]; then
+    # Anything the program left running in its group goes with it.
+    kill -KILL -- "-$program" 2>/dev/null
     kill "$watcher" "$timer" 2>/dev/null
     wait "$watcher" "$timer" 2>/dev/null
     finish "$status"
   fi
 
-  # The input ended or the time ran out: stop the program, for sure.
-  kill -TERM "$program" 2>/dev/null
+  # The input ended or the time ran out: stop the program's whole group,
+  # for sure.
+  kill -TERM -- "-$program" 2>/dev/null
   local tries=0
-  while kill -0 "$program" 2>/dev/null && ((tries < 20)); do
+  while kill -0 -- "-$program" 2>/dev/null && ((tries < 20)); do
     sleep 0.1
     tries=$((tries + 1))
   done
-  kill -KILL "$program" 2>/dev/null
+  kill -KILL -- "-$program" 2>/dev/null
   wait "$program" 2>/dev/null
   kill "$watcher" "$timer" 2>/dev/null
   wait "$watcher" "$timer" 2>/dev/null

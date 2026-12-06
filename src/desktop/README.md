@@ -1275,8 +1275,9 @@ window titles are untrusted. So:
    checks that the window named is in front; if not, nothing is typed.
    (Once typing has started, a window switch halfway sends the rest of the
    text to the new window, as on a local desktop.) Each
-   program on the device has its own time limit, and is stopped (or not
-   started) when its request's input ends early.
+   program on the device runs in a process group of its own, has its own
+   time limit, and is stopped with its group (or not started) when its
+   request's input ends early.
 5. Answers (the window's title and application) come back as JSON, are
    parsed on the server, and are never sent back to the device. Text typed
    from them has its control characters replaced, as on a desktop.
@@ -1289,8 +1290,9 @@ a request through the shared connection also gets `ProxyCommand=false`, so
 it fails instead of opening a connection of its own when the shared one is
 gone. At start the listener asks `ssh -G HOST` where the entry leads and
 refuses anything but this machine's loopback without a proxy; it copies
-only the destination, user, keys and host-key settings (known-hosts files,
-RevokedHostKeys; a KnownHostsCommand or an ambiguous path is refused) into a private
+only the destination, user, keys and host-key settings (known-hosts files, RevokedHostKeys,
+HostKeyAlgorithms, CASignatureAlgorithms; a KnownHostsCommand or an
+ambiguous path is refused) into a private
 configuration file that every ssh of the link reads alone, so nothing else
 of the SSH configuration (SendEnv, SetEnv, LocalCommand, a later edit)
 applies. ssh runs with only `HOME`, `PATH`, `USER` and `LOGNAME`.

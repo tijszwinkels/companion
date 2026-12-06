@@ -219,8 +219,13 @@ test('lost between calls, then back again', async (context) => {
   const { readdir } = await import('node:fs/promises');
   const [directory] = (await readdir(runtime)).filter((name) => name.startsWith('companion-link-'));
   const files = (await readdir(join(runtime, directory))).sort();
-  assert.equal(files.length, 2, files.join(' '));
-  assert.ok(files.includes('config'));
+  // The configuration, the owner file and exactly one socket.
+  assert.deepEqual(
+    files.filter((name) => name !== 'config' && name !== 'owner').length,
+    1,
+    files.join(' '),
+  );
+  assert.ok(files.includes('config') && files.includes('owner'));
 
   const again = await screen.capture(new AbortController().signal);
   assert.equal(again.window.address, windowAddress);
@@ -570,4 +575,67 @@ test('a stuck helper of the SSH configuration is ended with ssh -G', async (cont
     return found;
   };
   await eventually(async () => (await helpers()).length === 0, 5000, 'the helper to end');
+});
+
+test('a configuration helper that stays in the background does not hold up the start', async (context) => {
+  const rig = await linkedRig(context);
+  const { writeFile: write, readFile: read } = await import('node:fs/promises');
+
+  // `Match exec` starts a helper that goes to the background and keeps
+  // ssh's output open after ssh itself has exited.
+  const marker = '6.7891';
+  const config = join(rig.keys, 'config-background');
+  const original = await read(rig.sshConfig, 'utf8');
+  await write(config, `Match exec "sleep ${marker} &"\n  ServerAliveInterval 7\n\n${original}`);
+  const ssh = join(rig.serverPrograms, 'ssh-background');
+  await write(ssh, `#!/bin/sh\nexec /usr/bin/ssh -F '${config}' "$@"\n`, { mode: 0o755 });
+  context.after(async () => {
+    // The helper ends by itself after its sleep; do not wait for it.
+    for (const pid of await processesNaming(marker)) {
+      const commandLine = await read(`/proc/${pid}/cmdline`, 'utf8').catch(() => '');
+      if (commandLine.startsWith('sleep\u0000')) {
+        process.kill(pid, 'SIGKILL');
+      }
+    }
+  });
+
+  const runtime = await mkdtemp(join(rig.directory, 'rt-'));
+  const link = new DesktopLink({ host: linkedHost, runtimeDirectory: runtime, ssh, log: () => {} });
+  context.after(() => link.close());
+  const started = await timed(link.start());
+  assert.equal(started.error, undefined, String(started.error));
+  assert.ok(started.ms < 3000, `${started.ms} ms, not the helper's ${marker} s`);
+});
+
+test('directories left by a crashed listener are removed at the next start', async (context) => {
+  const rig = await linkedRig(context);
+  const { mkdir: makeDirectory, writeFile: write, readdir } = await import('node:fs/promises');
+  const runtime = await mkdtemp(join(rig.directory, 'rt-'));
+
+  // A process that has ended, for the owner of the stale directory.
+  const ended = spawn('true');
+  const endedPid = ended.pid!;
+  await new Promise((resolve) => ended.once('close', resolve));
+
+  const stale = join(runtime, 'companion-link-stale1');
+  await makeDirectory(stale, { mode: 0o700 });
+  await write(join(stale, 'owner'), `${endedPid}\n`);
+  await write(join(stale, 'config'), 'Host x\n');
+  const living = join(runtime, 'companion-link-alive1');
+  await makeDirectory(living, { mode: 0o700 });
+  await write(join(living, 'owner'), `${process.pid}\n`);
+
+  const link = new DesktopLink({
+    host: linkedHost,
+    runtimeDirectory: runtime,
+    ssh: rig.ssh,
+    log: () => {},
+  });
+  context.after(() => link.close());
+  await link.start();
+
+  const names = await readdir(runtime);
+  assert.ok(!names.includes('companion-link-stale1'), names.join(' '));
+  assert.ok(names.includes('companion-link-alive1'), 'a living owner keeps its directory');
+  assert.equal(names.filter((name) => name.startsWith('companion-link-')).length, 2);
 });

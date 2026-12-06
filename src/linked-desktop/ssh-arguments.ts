@@ -12,8 +12,9 @@
  * (HostName 127.0.0.1, Port), which user and key to use, and which host key
  * to expect (HostKeyAlias, known_hosts). It is read once, at start, with
  * `ssh -G` (`checkResolvedConfiguration`): it must lead to this machine's
- * loopback without a proxy. From its answer only those settings (and a
- * RevokedHostKeys file; a KnownHostsCommand is refused) are copied
+ * loopback without a proxy. From its answer only those settings (with the
+ * host-key policy: RevokedHostKeys, HostKeyAlgorithms, CASignatureAlgorithms;
+ * a KnownHostsCommand is refused) are copied
  * into a private configuration file (`privateConfiguration`), and every ssh
  * of the link reads that file alone (`-F`): nothing else of the user's or
  * the system's SSH configuration applies (no SendEnv or SetEnv, no
@@ -21,6 +22,8 @@
  * reconnect elsewhere. The options below keep the connection from ever
  * asking a question and require the device's host key to be known.
  */
+
+import { existsSync } from 'node:fs';
 
 import { holdRequestWord, type LinkRequestWord } from './requests.ts';
 
@@ -153,6 +156,9 @@ export interface LinkConfiguration {
   globalKnownHostsFiles: string[];
   /** Host keys that must never be trusted again (RevokedHostKeys). */
   revokedHostKeys: string | undefined;
+  /** Which kinds of host keys and certificate signatures are accepted. */
+  hostKeyAlgorithms: string | undefined;
+  caSignatureAlgorithms: string | undefined;
 }
 
 /**
@@ -214,6 +220,8 @@ export function checkResolvedConfiguration(host: string, output: string): LinkCo
     userKnownHostsFiles: fileList('userknownhostsfile'),
     globalKnownHostsFiles: fileList('globalknownhostsfile'),
     revokedHostKeys: one('revokedhostkeys'),
+    hostKeyAlgorithms: one('hostkeyalgorithms'),
+    caSignatureAlgorithms: one('casignaturealgorithms'),
   };
 
   // A command that supplies host keys cannot be copied as a plain value,
@@ -225,17 +233,31 @@ export function checkResolvedConfiguration(host: string, output: string): LinkCo
 
   // `ssh -G` prints the known-hosts files on one line, expanded to absolute
   // paths and without quotes, so a path with a space in it cannot be told
-  // apart from two paths. Every part must be an absolute path; a split one
-  // leaves a part that is not, and the configuration is refused.
-  for (const file of [
-    ...configuration.userKnownHostsFiles,
-    ...configuration.globalKnownHostsFiles,
-  ]) {
-    if (!file.startsWith('/')) {
-      throw Error(
-        `--linked-desktop ${host}: the known-hosts files of the Host entry cannot be told ` +
-          'apart (a path with a space?); use paths without spaces',
-      );
+  // apart from two paths. Every part must be an absolute path (or `none`);
+  // a split path leaves a part that is not, or two parts that together name
+  // an existing file: refused. A `%` would be expanded once more when the
+  // private configuration is read: refused too.
+  const trustFiles = [...configuration.userKnownHostsFiles, ...configuration.globalKnownHostsFiles];
+  if (configuration.revokedHostKeys !== undefined) {
+    trustFiles.push(configuration.revokedHostKeys);
+  }
+  const ambiguous = Error(
+    `--linked-desktop ${host}: the known-hosts files of the Host entry cannot be told ` +
+      'apart (a path with a space or a %?); use plain paths',
+  );
+  for (const file of trustFiles) {
+    if (file === 'none') {
+      continue;
+    }
+    if (!file.startsWith('/') || file.includes('%')) {
+      throw ambiguous;
+    }
+  }
+  for (const files of [configuration.userKnownHostsFiles, configuration.globalKnownHostsFiles]) {
+    for (let index = 0; index + 1 < files.length; index += 1) {
+      if (existsSync(`${files[index]} ${files[index + 1]}`)) {
+        throw ambiguous;
+      }
     }
   }
 
@@ -253,6 +275,12 @@ export function checkResolvedConfiguration(host: string, output: string): LinkCo
   }
   if (configuration.revokedHostKeys !== undefined) {
     values.push(configuration.revokedHostKeys);
+  }
+  if (configuration.hostKeyAlgorithms !== undefined) {
+    values.push(configuration.hostKeyAlgorithms);
+  }
+  if (configuration.caSignatureAlgorithms !== undefined) {
+    values.push(configuration.caSignatureAlgorithms);
   }
   for (const value of values) {
     if (!plainValue.test(value)) {
@@ -290,6 +318,14 @@ export function privateConfiguration(host: string, configuration: LinkConfigurat
   }
   if (configuration.revokedHostKeys !== undefined && configuration.revokedHostKeys !== 'none') {
     lines.push(`  RevokedHostKeys ${configuration.revokedHostKeys}`);
+  }
+  // The host-key policy of the entry, as ssh resolved it: the private
+  // configuration accepts no other kind of host key than the original.
+  if (configuration.hostKeyAlgorithms !== undefined) {
+    lines.push(`  HostKeyAlgorithms ${configuration.hostKeyAlgorithms}`);
+  }
+  if (configuration.caSignatureAlgorithms !== undefined) {
+    lines.push(`  CASignatureAlgorithms ${configuration.caSignatureAlgorithms}`);
   }
   return lines.join('\n') + '\n';
 }

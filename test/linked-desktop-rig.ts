@@ -404,14 +404,20 @@ export async function guideBlock(firstLine: string): Promise<string[]> {
 
 /**
  * The guide's `Match Address 127.0.0.1,::1` block for the device's sshd,
- * with `you` replaced by `user` and the key file by `authorizedKeys`.
+ * with `you` replaced by `user`, the key file by `authorizedKeys` and the
+ * entry script's forced command by `forcedCommand`.
  */
-export async function deviceMatchBlock(user: string, authorizedKeys: string): Promise<string[]> {
+export async function deviceMatchBlock(
+  user: string,
+  authorizedKeys: string,
+  forcedCommand: string,
+): Promise<string[]> {
   const block = await guideBlock('Match Address 127.0.0.1,::1');
   return block.map((line) =>
     line
       .replace(/^(\s*AllowUsers) you$/, `$1 ${user}`)
-      .replace(/^(\s*AuthorizedKeysFile) .*$/, `$1 ${authorizedKeys}`),
+      .replace(/^(\s*AuthorizedKeysFile) .*$/, `$1 ${authorizedKeys}`)
+      .replace(/^(\s*ForceCommand) .*$/, `$1 ${forcedCommand}`),
   );
 }
 
@@ -476,7 +482,7 @@ export async function linkedRig(
       'LogLevel ERROR',
       // The guide's block for connections arriving on the device's loopback,
       // as the guide prints it, with this test's user and key file.
-      ...(await deviceMatchBlock(user, authorizedKeys)),
+      ...(await deviceMatchBlock(user, authorizedKeys, forced)),
       '',
     ].join('\n'),
   );

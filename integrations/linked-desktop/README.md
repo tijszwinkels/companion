@@ -101,7 +101,8 @@ On the device:
 
 - Hyprland, `grim` and `wtype`. Companion's [patched wtype](../wtype/README.md) avoids a
   known punctuation fault; see below for how to use it.
-- `bash` 5.1 or later, coreutils (`head`, `timeout`, `sleep`), `awk` and
+- `bash` 5.1 or later, coreutils (`head`, `timeout`, `sleep`), `setsid`
+  (util-linux), `awk` and
   `iconv`.
 - An OpenSSH server. It may listen on loopback only
   (`ListenAddress 127.0.0.1` and `ListenAddress ::1` in `/etc/ssh/sshd_config`).
@@ -147,6 +148,7 @@ Match Address 127.0.0.1,::1
     AuthorizedPrincipalsFile none
     TrustedUserCAKeys none
     AcceptEnv COMPANION_LINK_ACCEPTS_NO_VARIABLES
+    ForceCommand /home/you/.local/bin/companion-link-entry
     DisableForwarding yes
     PermitTTY no
     PermitUserRC no
@@ -156,22 +158,28 @@ Connections from the device's own loopback then reach only your account
 (`AllowUsers`; put your user name there), and only with a key from
 `~/.ssh/companion-link_authorized_keys`: no other key source (no
 `AuthorizedKeysCommand`, no certificate authority) and no environment
-variables from the client (`AcceptEnv` names one that nobody sends). This
+variables from the client (`AcceptEnv` names one that nobody sends), and
+whatever key is used, only the entry script runs (`ForceCommand`, which also
+wins over a `ForceCommand` set for the whole device, such as
+`internal-sftp`). This
 also applies to an `ssh localhost` of your own. Check what the SSH server
 will really use for such a connection; the output must show exactly these
 values, whatever the rest of your configuration says:
 
 ```sh
 sudo sshd -T -C addr=127.0.0.1,user=you,host=localhost,laddr=127.0.0.1,lport=22 \
-  | grep -E '^(allowusers|authenticationmethods|authorizedkeysfile|authorizedkeyscommand |authorizedprincipalsfile|trustedusercakeys|acceptenv|disableforwarding|permittty|passwordauthentication|kbdinteractiveauthentication) '
+  | grep -E '^(allowusers|authenticationmethods|authorizedkeysfile|authorizedkeyscommand|authorizedprincipalsfile|trustedusercakeys|acceptenv|forcecommand|disableforwarding|permittty|passwordauthentication|kbdinteractiveauthentication) '
 ```
 
 Expect `allowusers you`, `authenticationmethods publickey`,
 `authorizedkeysfile .ssh/companion-link_authorized_keys`,
 `authorizedkeyscommand none`, `authorizedprincipalsfile none`,
 `trustedusercakeys none`, `acceptenv COMPANION_LINK_ACCEPTS_NO_VARIABLES`,
+`forcecommand /home/you/.local/bin/companion-link-entry`,
 `disableforwarding yes`, `permittty no`, and `no` for both password
-settings. Put one line in that file, with the public key from
+settings.
+
+Put one line in `~/.ssh/companion-link_authorized_keys`, with the public key from
 step 1 (`~/.ssh/companion-listener.pub` on the server) at the end:
 
 ```text
@@ -184,9 +192,11 @@ chmod 600 ~/.ssh/companion-link_authorized_keys
 
 `restrict` allows no terminal and no forwarding; `from=` accepts the key
 only from the device's own loopback, which is where the forward arrives;
-`command=` runs the entry script whatever the server asks for. To use the
-patched `wtype`, put its directory first in the script's `PATH`:
-`command="PATH=/home/you/wtype:/usr/local/bin:/usr/bin exec /home/you/.local/bin/companion-link-entry"`.
+`command=` runs the entry script whatever the server asks for (the
+`ForceCommand` of the `Match` block does the same once more). To use the
+patched `wtype`, put its directory first in the script's `PATH`, in the
+`ForceCommand` line (it is the one that runs):
+`ForceCommand PATH=/home/you/wtype:/usr/local/bin:/usr/bin exec /home/you/.local/bin/companion-link-entry`.
 
 **3. On the device: a key for the outgoing connection, and a Host entry.**
 
@@ -238,6 +248,7 @@ Match User companion-tunnel
     X11Forwarding no
     AllowAgentForwarding no
     PermitTTY no
+    PermitTunnel no
     ForceCommand /usr/bin/false
     ClientAliveInterval 15
     ClientAliveCountMax 3
@@ -365,6 +376,7 @@ failed`: the server's port is still held by an earlier connection, or
   on the server itself) and use no `ProxyCommand` or `ProxyJump`.
 - … `must not use a KnownHostsCommand` or `known-hosts files … cannot be told
 apart`: the listener copies the entry's host-key settings into its own
-  configuration (known-hosts files and a `RevokedHostKeys` file, nothing
-  else) and refuses what it cannot copy exactly: a `KnownHostsCommand`, or a
-  known-hosts path with a space in it.
+  configuration (known-hosts files, a `RevokedHostKeys` file and the
+  accepted host-key algorithms, nothing else) and refuses what it cannot
+  copy exactly: a `KnownHostsCommand`, or a known-hosts path with a space or
+  a `%` in it.

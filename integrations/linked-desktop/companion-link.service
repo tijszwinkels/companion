@@ -42,12 +42,15 @@ TimeoutStartSec=30
 # dead connection is noticed within about 15 seconds, and the forward closes
 # with it. ControlMaster/ControlPath: a connection of its own, never one
 # shared with other ssh processes, so stopping this service really closes
-# the forward. The forward binds the server's loopback only, and leads to
-# this computer's loopback only.
+# the forward. ClearAllForwardings=no: a `ClearAllForwardings yes` in this
+# computer's ssh configuration would silently drop the forward below. The
+# forward binds the server's loopback only, and leads to this computer's
+# loopback only.
 ExecStart=/usr/bin/ssh -f -N -T \
     -o BatchMode=yes \
     -o StrictHostKeyChecking=yes \
     -o ExitOnForwardFailure=yes \
+    -o ClearAllForwardings=no \
     -o ConnectTimeout=10 \
     -o ControlMaster=no \
     -o ControlPath=none \

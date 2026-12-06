@@ -9,13 +9,14 @@
 
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
 import {
   deviceMatchBlock,
+  guidePath,
   eventually,
   linkedRig,
   standInDevice,
@@ -544,6 +545,33 @@ test('typing stops when the input ends before typing does', async (context) => {
   assert.deepEqual(await device.programsRunning(), []);
 });
 
+test('typing stops even when wtype is a wrapper that starts the writer as a child', async (context) => {
+  const device = await standInDevice(context);
+  await device.control({ typeDelayMs: 40 });
+  const { readFile: read, writeFile: write } = await import('node:fs/promises');
+
+  // A wrapper that does not exec: the writer is its child, not itself.
+  const wrapper = join(device.programs, 'wtype');
+  const original = await read(wrapper, 'utf8');
+  await write(wrapper, original.replace('exec ', '').trimEnd() + ' &\nwait\n', { mode: 0o755 });
+
+  const text = 'abcdefghijklmnopqrstuvwxyz'.repeat(4);
+  const typing = device.runEntry('type', typingInput(text), {}, { keepOpen: true });
+  await eventually(async () => (await device.typed()).length > 3, 20_000, 'some typing');
+  typing.child.stdin!.end();
+  const result = await typing.finished;
+  assert.equal(result.status, stopped, result.stderr);
+
+  // The writer (the wrapper's child) has ended too: typing stopped.
+  await eventually(
+    async () => (await device.programsRunning()).length === 0,
+    5000,
+    'the writer to end',
+  );
+  const typed = await device.typed();
+  assert.ok(typed.length < text.length, `${typed.length} characters`);
+});
+
 test('typing finishes and answers while the input stays open', async (context) => {
   const device = await standInDevice(context);
   await device.control({ typeDelayMs: 5 });
@@ -745,7 +773,12 @@ test("the guide's device Match block wins over permissive settings for the forwa
       'AuthorizedKeysCommandUser nobody',
       'AuthorizedPrincipalsFile /etc/ssh/principals',
       'AllowTcpForwarding yes',
-      ...(await deviceMatchBlock(user, '.ssh/companion-link_authorized_keys')),
+      'ForceCommand internal-sftp',
+      ...(await deviceMatchBlock(
+        user,
+        '.ssh/companion-link_authorized_keys',
+        '/home/user/.local/bin/companion-link-entry',
+      )),
       '',
     ].join('\n'),
   );
@@ -777,6 +810,8 @@ test("the guide's device Match block wins over permissive settings for the forwa
     assert.equal(settings.get('authorizedprincipalsfile'), 'none');
     assert.equal(settings.get('trustedusercakeys'), 'none');
     assert.equal(settings.get('acceptenv'), 'COMPANION_LINK_ACCEPTS_NO_VARIABLES');
+    // A ForceCommand of the whole device (file transfer) does not apply.
+    assert.equal(settings.get('forcecommand'), '/home/user/.local/bin/companion-link-entry');
     assert.equal(settings.get('passwordauthentication'), 'no');
     assert.equal(settings.get('kbdinteractiveauthentication'), 'no');
     assert.equal(settings.get('disableforwarding'), 'yes');
@@ -787,4 +822,26 @@ test("the guide's device Match block wins over permissive settings for the forwa
   // what arrives through the forward.
   const elsewhere = await effective('192.0.2.1');
   assert.equal(elsewhere.get('acceptenv'), '*');
+  assert.equal(elsewhere.get('forcecommand'), 'internal-sftp');
+
+  // The guide's check command reads these same names (none hidden by a
+  // stray space in its filter).
+  const guide = await readFile(guidePath, 'utf8');
+  const filter = /grep -E '\^\(([^)]*)\) '/.exec(guide);
+  assert.ok(filter, 'the guide has the sshd -T filter');
+  const names = filter[1].split('|');
+  for (const name of [
+    'allowusers',
+    'authorizedkeyscommand',
+    'trustedusercakeys',
+    'acceptenv',
+    'forcecommand',
+    'disableforwarding',
+  ]) {
+    assert.ok(names.includes(name), name);
+  }
+  assert.ok(
+    names.every((name) => /^[a-z]+$/.test(name)),
+    names.join('|'),
+  );
 });

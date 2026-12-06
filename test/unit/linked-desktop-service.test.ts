@@ -26,6 +26,7 @@ import { root } from '../headless-fixture.ts';
 import {
   accepting,
   eventually,
+  guideBlock,
   linkedRig,
   processesNaming,
   type LinkedRig,
@@ -88,18 +89,11 @@ async function serverSshd(context: TestContext, rig: LinkedRig, forwardPort: num
       'KbdInteractiveAuthentication no',
       'LogLevel ERROR',
       // The guide's Match block, for this test's user.
-      `Match User ${user}`,
-      '    AllowTcpForwarding remote',
-      `    PermitListen 127.0.0.1:${forwardPort}`,
-      '    PermitOpen none',
-      '    AllowStreamLocalForwarding no',
-      '    GatewayPorts no',
-      '    X11Forwarding no',
-      '    AllowAgentForwarding no',
-      '    PermitTTY no',
-      '    ForceCommand /usr/bin/false',
-      '    ClientAliveInterval 15',
-      '    ClientAliveCountMax 3',
+      ...(await guideBlock('Match User companion-tunnel')).map((line) =>
+        line
+          .replace(/^Match User companion-tunnel$/, `Match User ${user}`)
+          .replace(/127\.0\.0\.1:22022/, `127.0.0.1:${forwardPort}`),
+      ),
       '',
     ].join('\n'),
   );
@@ -188,6 +182,7 @@ test('the service file is valid systemd', async () => {
     'BatchMode=yes',
     'StrictHostKeyChecking=yes',
     'ExitOnForwardFailure=yes',
+    'ClearAllForwardings=no',
     'ConnectTimeout=10',
     'ControlMaster=no',
     'ControlPath=none',
@@ -345,4 +340,51 @@ test("the device's key opens nothing on the server but the forward", async (cont
   // ssh exits at once (ExitOnForwardFailure).
   assert.notEqual(await deviceSsh(['-R', `127.0.0.1:${await freePort()}:127.0.0.1:22`]), 0);
   assert.notEqual(await deviceSsh(['-R', `0.0.0.0:${forwardPort}:127.0.0.1:22`]), 0);
+});
+
+test("the guide's tunnel-account block wins over a permissive server", async (context) => {
+  const { mkdtemp: makeTemporary, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const directory = await makeTemporary(join(tmpdir(), 'companion-linked-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  await run('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', join(directory, 'host')]);
+  const user = (await run('id', ['-un'])).stdout.trim();
+
+  const config = join(directory, 'sshd_config');
+  await writeFile(
+    config,
+    [
+      `HostKey ${join(directory, 'host')}`,
+      'PermitTunnel yes',
+      'GatewayPorts yes',
+      'AllowTcpForwarding yes',
+      'AllowStreamLocalForwarding yes',
+      'X11Forwarding yes',
+      ...(await guideBlock('Match User companion-tunnel')).map((line) =>
+        line.replace(/^Match User companion-tunnel$/, `Match User ${user}`),
+      ),
+      '',
+    ].join('\n'),
+  );
+  const { stdout } = await run('/usr/sbin/sshd', [
+    '-T',
+    '-f',
+    config,
+    '-C',
+    `addr=192.0.2.9,user=${user},host=device,laddr=127.0.0.1,lport=22`,
+  ]);
+  const settings = new Map(
+    stdout
+      .split('\n')
+      .filter((line) => line.includes(' '))
+      .map((line) => [line.slice(0, line.indexOf(' ')), line.slice(line.indexOf(' ') + 1)]),
+  );
+  assert.equal(settings.get('permittunnel'), 'no');
+  assert.equal(settings.get('gatewayports'), 'no');
+  assert.equal(settings.get('allowtcpforwarding'), 'remote');
+  assert.equal(settings.get('allowstreamlocalforwarding'), 'no');
+  assert.equal(settings.get('permitopen'), 'none');
+  assert.equal(settings.get('permitlisten'), '127.0.0.1:22022');
+  assert.equal(settings.get('forcecommand'), '/usr/bin/false');
+  assert.equal(settings.get('x11forwarding'), 'no');
 });

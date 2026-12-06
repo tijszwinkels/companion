@@ -37,7 +37,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -89,6 +89,53 @@ export interface DesktopLinkOptions {
   readyTimeoutMs?: number;
 }
 
+/**
+ * Remove the `companion-link-*` directories of listeners that are gone:
+ * their owner file names a process that no longer exists. A directory
+ * without an owner file is removed only when it is older than a minute (it
+ * may belong to a link that is starting right now).
+ */
+async function reclaimStaleDirectories(runtimeDirectory: string): Promise<void> {
+  let names: string[] = [];
+  try {
+    names = await readdir(runtimeDirectory);
+  } catch {
+    return;
+  }
+
+  for (const name of names) {
+    if (!name.startsWith('companion-link-')) {
+      continue;
+    }
+    const directory = join(runtimeDirectory, name);
+    let stale = false;
+    try {
+      const owner = Number((await readFile(join(directory, 'owner'), 'utf8')).trim());
+      stale = Number.isInteger(owner) && owner > 0 && !processExists(owner);
+    } catch {
+      try {
+        const info = await stat(directory);
+        stale = info.isDirectory() && Date.now() - info.mtimeMs > 60_000;
+      } catch {
+        stale = false;
+      }
+    }
+    if (stale) {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+}
+
+/** Whether a process with this number exists (of any user). */
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 /** Keep only the end of a process's error output, on one line. */
 function tail(text: string): string {
   return text.trim().replace(/\s+/g, ' ').slice(-errorTailCharacters);
@@ -136,9 +183,15 @@ export class DesktopLink extends EventEmitter {
   async start(): Promise<void> {
     await this.checkHostEntry();
 
+    // Directories left by listeners that ended without closing (a crash)
+    // are removed first.
+    await reclaimStaleDirectories(this.options.runtimeDirectory);
+
     // mkdtemp creates the directory with mode 0700. A new name per start
     // means a socket left by a crashed listener can never be in the way.
+    // The owner file names this process, for the clean-up above.
     this.controlDirectory = await mkdtemp(join(this.options.runtimeDirectory, 'companion-link-'));
+    await writeFile(join(this.controlDirectory, 'owner'), `${process.pid}\n`, { mode: 0o600 });
     // The longest socket name this link will use (see holdOneConnection).
     // The limit is in bytes, as the kernel counts it.
     const longest = Buffer.byteLength(join(this.controlDirectory, 's999999'));
@@ -221,19 +274,47 @@ export class DesktopLink extends EventEmitter {
         // The group has already ended.
       }
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killGroup();
-    }, 5000);
 
+    // Settles when ssh has exited and its output has ended, or shortly
+    // after it exited (a helper that went to the background may keep the
+    // pipes open; ssh's own output is complete when it exits), or at the
+    // deadline: never later than five seconds.
     const code = await new Promise<number | null>((resolve) => {
+      let exited = false;
+      let exitCode: number | null = null;
+      let outputEnded = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killGroup();
+        resolve(null);
+      }, 5000);
+      const settle = (status: number | null) => {
+        clearTimeout(timer);
+        resolve(status);
+      };
+
+      child.stdout!.once('end', () => {
+        outputEnded = true;
+        if (exited) {
+          settle(exitCode);
+        }
+      });
+      child.once('exit', (status) => {
+        exited = true;
+        exitCode = status;
+        if (outputEnded) {
+          settle(status);
+        } else {
+          setTimeout(() => settle(status), 200);
+        }
+      });
       child.once('error', (error) => {
         errors = error.message;
-        resolve(null);
+        settle(null);
       });
-      child.once('close', (status) => resolve(status));
     });
-    clearTimeout(timer);
+    child.stdout!.destroy();
+    child.stderr!.destroy();
 
     if (timedOut) {
       throw Error(`--linked-desktop: ssh -G ${this.host} did not answer within 5 s`);
@@ -550,7 +631,9 @@ export class DesktopLink extends EventEmitter {
     }
     if (outcome.code !== 0) {
       const detail = tail(errors) || `exit status ${outcome.code}`;
-      return new LinkedDeviceError(`${file} on the linked device: ${detail}`);
+      const failure = new LinkedDeviceError(`${file} on the linked device: ${detail}`);
+      failure.status = outcome.code ?? undefined;
+      return failure;
     }
     return undefined;
   }

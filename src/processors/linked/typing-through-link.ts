@@ -41,6 +41,9 @@ import { typeIntoCapturedWindow } from '../../system/text-input.ts';
 import type { EnterTextToApplication } from '../enter-text-to-application.ts';
 import type { SendTextToApplication } from '../send-text-to-application.ts';
 
+/** Entry-script statuses that come before any keystroke (errors.ts). */
+const beforeAnyKeystroke = new Set([64, 65, 69]);
+
 export class TypingThroughLink implements UserSensorProcessor {
   readonly id: string;
   readonly label: string;
@@ -92,9 +95,15 @@ export class TypingThroughLink implements UserSensorProcessor {
         }
         return answer;
       } catch (error) {
-        // The device answered (it refused, or wtype failed): known not
-        // pressed. Or the request never left (the link was down already).
-        const answered = error instanceof LinkedDeviceError;
+        // The device refused before any keystroke (a refused value, another
+        // window in front, no graphical session): known not pressed. Or the
+        // request never left (the link was down already). Any other device
+        // failure (wtype failed, timed out, was stopped) may come after the
+        // keystroke: still uncertain.
+        const answered =
+          error instanceof LinkedDeviceError &&
+          error.status !== undefined &&
+          beforeAnyKeystroke.has(error.status);
         const neverSent = error instanceof LinkUnavailableError && error.request === undefined;
         if (isReturn && (answered || neverSent)) {
           returnUnanswered = false;

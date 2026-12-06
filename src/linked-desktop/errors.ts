@@ -38,6 +38,12 @@ export class LinkedDeviceError extends Error {
   /** The request the device refused or failed. */
   request?: string;
 
+  /**
+   * The entry script's exit status. 64 (refused), 65 (another window in
+   * front) and 69 (no graphical session) mean no keystroke was made.
+   */
+  status?: number;
+
   constructor(message: string) {
     super(message);
     this.name = 'LinkedDeviceError';
