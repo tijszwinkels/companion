@@ -14,7 +14,13 @@ import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
-import { eventually, linkedRig, standInDevice, type StandInDevice } from '../linked-desktop-rig.ts';
+import {
+  deviceMatchBlock,
+  eventually,
+  linkedRig,
+  standInDevice,
+  type StandInDevice,
+} from '../linked-desktop-rig.ts';
 
 const refused = 64;
 const otherWindow = 65;
@@ -458,6 +464,34 @@ test('the display and the Hyprland instance are one session', async (context) =>
   assert.equal(result.status, noSession);
 });
 
+test('the focus check before typing is stopped too when the input ends', async (context) => {
+  const device = await standInDevice(context);
+  // The compositor hangs while the device checks the window in front.
+  await device.control({ slowMs: { hyprctl: 60_000 } });
+
+  for (const request of ['key-return', 'type']) {
+    const input = request === 'type' ? typingInput('never typed') : windowLine;
+    const running = device.runEntry(request, input, {}, { keepOpen: true });
+    await eventually(async () => (await device.programsRunning()).length > 0, 20_000, 'hyprctl');
+    const endedAt = performance.now();
+    running.child.stdin!.end();
+    const result = await running.finished;
+
+    assert.equal(result.status, stopped, `${request}: ${result.stderr}`);
+    assert.ok(performance.now() - endedAt < 5000, 'not after the time limit');
+    await eventually(
+      async () => (await device.programsRunning()).length === 0,
+      10_000,
+      'no hyprctl',
+    );
+  }
+  assert.deepEqual(
+    (await desktopCalls(device)).filter((call) => call.program === 'wtype'),
+    [],
+  );
+  assert.equal(await device.typed(), '');
+});
+
 test('Return is stopped when the input ends before it is pressed', async (context) => {
   const device = await standInDevice(context);
   await device.control({ slowMs: { wtype: 60_000 } });
@@ -682,4 +716,75 @@ test('through a real sshd: the forced command, and nothing else, runs', async (c
   const refusedForward = await forwardAttempt();
   assert.equal(refusedForward.status, 255, refusedForward.stderr);
   assert.match(refusedForward.stderr, /remote port forwarding failed/);
+});
+
+test("the guide's device Match block wins over permissive settings for the forward", async (context) => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const run = promisify(execFile);
+
+  const directory = await mkdtemp(join(tmpdir(), 'companion-linked-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  await run('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', join(directory, 'host')]);
+  await run('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', join(directory, 'ca')]);
+  const user = (await run('id', ['-un'])).stdout.trim();
+
+  // A device whose SSH server is set up generously: other key sources, a
+  // certificate authority, any environment variable, passwords.
+  const config = join(directory, 'sshd_config');
+  await writeFile(
+    config,
+    [
+      `HostKey ${join(directory, 'host')}`,
+      'PasswordAuthentication yes',
+      'AcceptEnv *',
+      `TrustedUserCAKeys ${join(directory, 'ca.pub')}`,
+      'AuthorizedKeysCommand /usr/bin/true',
+      'AuthorizedKeysCommandUser nobody',
+      'AuthorizedPrincipalsFile /etc/ssh/principals',
+      'AllowTcpForwarding yes',
+      ...(await deviceMatchBlock(user, '.ssh/companion-link_authorized_keys')),
+      '',
+    ].join('\n'),
+  );
+
+  const effective = async (address: string) => {
+    const { stdout } = await run('/usr/sbin/sshd', [
+      '-T',
+      '-f',
+      config,
+      '-C',
+      `addr=${address},user=${user},host=localhost,laddr=${address},lport=22`,
+    ]);
+    const settings = new Map<string, string>();
+    for (const line of stdout.split('\n')) {
+      const space = line.indexOf(' ');
+      if (space > 0) {
+        settings.set(line.slice(0, space), line.slice(space + 1));
+      }
+    }
+    return settings;
+  };
+
+  for (const address of ['127.0.0.1', '::1']) {
+    const settings = await effective(address);
+    assert.equal(settings.get('allowusers'), user, address);
+    assert.equal(settings.get('authenticationmethods'), 'publickey');
+    assert.equal(settings.get('authorizedkeysfile'), '.ssh/companion-link_authorized_keys');
+    assert.equal(settings.get('authorizedkeyscommand'), 'none');
+    assert.equal(settings.get('authorizedprincipalsfile'), 'none');
+    assert.equal(settings.get('trustedusercakeys'), 'none');
+    assert.equal(settings.get('acceptenv'), 'COMPANION_LINK_ACCEPTS_NO_VARIABLES');
+    assert.equal(settings.get('passwordauthentication'), 'no');
+    assert.equal(settings.get('kbdinteractiveauthentication'), 'no');
+    assert.equal(settings.get('disableforwarding'), 'yes');
+    assert.equal(settings.get('permittty'), 'no');
+  }
+
+  // Other addresses keep the device's own settings: the block is only for
+  // what arrives through the forward.
+  const elsewhere = await effective('192.0.2.1');
+  assert.equal(elsewhere.get('acceptenv'), '*');
 });

@@ -1289,7 +1289,8 @@ a request through the shared connection also gets `ProxyCommand=false`, so
 it fails instead of opening a connection of its own when the shared one is
 gone. At start the listener asks `ssh -G HOST` where the entry leads and
 refuses anything but this machine's loopback without a proxy; it copies
-only the destination, user, keys and host-key settings into a private
+only the destination, user, keys and host-key settings (known-hosts files,
+RevokedHostKeys; a KnownHostsCommand or an ambiguous path is refused) into a private
 configuration file that every ssh of the link reads alone, so nothing else
 of the SSH configuration (SendEnv, SetEnv, LocalCommand, a later edit)
 applies. ssh runs with only `HOME`, `PATH`, `USER` and `LOGNAME`.

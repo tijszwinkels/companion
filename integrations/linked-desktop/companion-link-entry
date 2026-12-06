@@ -126,11 +126,21 @@ read_line() {
 
 # The address of the window in front, from hyprctl's JSON: the line that
 # starts with its "address" key (window titles are JSON strings, so their
-# text can never start a line).
+# text can never start a line). hyprctl runs watched, like every program
+# here: if the input ends meanwhile, it is stopped. Prints the address and
+# returns 0; returns the stopped status when the input ended, 1 otherwise.
 window_in_front() {
   local output
+  local status
   local line
-  output=$(timeout -k 1 "$query_seconds" hyprctl -j activewindow </dev/null) || return 1
+  output=$(run_watched "$query_seconds" hyprctl -j activewindow)
+  status=$?
+  if ((status == stopped_status)); then
+    return "$stopped_status"
+  fi
+  if ((status != 0)); then
+    return 1
+  fi
   while IFS= read -r line; do
     if [[ $line =~ ^\{?[[:space:]]*\"address\":[[:space:]]*\"(0x[0-9a-fA-F]{1,16})\" ]]; then
       printf '%s' "${BASH_REMATCH[1]}"
@@ -144,7 +154,13 @@ window_in_front() {
 check_window_in_front() {
   local expected=$1
   local current
-  if ! current=$(window_in_front); then
+  local status
+  current=$(window_in_front)
+  status=$?
+  if ((status == stopped_status)); then
+    exit "$stopped_status"
+  fi
+  if ((status != 0)); then
     printf 'companion-link: not typed: no window in front\n' >&2
     exit "$other_window_status"
   fi

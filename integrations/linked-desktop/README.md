@@ -138,18 +138,40 @@ the Companion key: no password, no other key, no forwarding. At the end of
 
 ```text
 Match Address 127.0.0.1,::1
+    AllowUsers you
     AuthenticationMethods publickey
     PasswordAuthentication no
     KbdInteractiveAuthentication no
     AuthorizedKeysFile .ssh/companion-link_authorized_keys
+    AuthorizedKeysCommand none
+    AuthorizedPrincipalsFile none
+    TrustedUserCAKeys none
+    AcceptEnv COMPANION_LINK_ACCEPTS_NO_VARIABLES
     DisableForwarding yes
     PermitTTY no
     PermitUserRC no
 ```
 
-Connections from the device's own loopback then accept only keys in
-`~/.ssh/companion-link_authorized_keys` (this also applies to an `ssh
-localhost` of your own). Put one line in that file, with the public key from
+Connections from the device's own loopback then reach only your account
+(`AllowUsers`; put your user name there), and only with a key from
+`~/.ssh/companion-link_authorized_keys`: no other key source (no
+`AuthorizedKeysCommand`, no certificate authority) and no environment
+variables from the client (`AcceptEnv` names one that nobody sends). This
+also applies to an `ssh localhost` of your own. Check what the SSH server
+will really use for such a connection; the output must show exactly these
+values, whatever the rest of your configuration says:
+
+```sh
+sudo sshd -T -C addr=127.0.0.1,user=you,host=localhost,laddr=127.0.0.1,lport=22 \
+  | grep -E '^(allowusers|authenticationmethods|authorizedkeysfile|authorizedkeyscommand |authorizedprincipalsfile|trustedusercakeys|acceptenv|disableforwarding|permittty|passwordauthentication|kbdinteractiveauthentication) '
+```
+
+Expect `allowusers you`, `authenticationmethods publickey`,
+`authorizedkeysfile .ssh/companion-link_authorized_keys`,
+`authorizedkeyscommand none`, `authorizedprincipalsfile none`,
+`trustedusercakeys none`, `acceptenv COMPANION_LINK_ACCEPTS_NO_VARIABLES`,
+`disableforwarding yes`, `permittty no`, and `no` for both password
+settings. Put one line in that file, with the public key from
 step 1 (`~/.ssh/companion-listener.pub` on the server) at the end:
 
 ```text
@@ -341,3 +363,8 @@ failed`: the server's port is still held by an earlier connection, or
 - The listener stops at start with `the Host entry leads to …`: the
   `companion-device` entry must say `HostName 127.0.0.1` (the forwarded port
   on the server itself) and use no `ProxyCommand` or `ProxyJump`.
+- … `must not use a KnownHostsCommand` or `known-hosts files … cannot be told
+apart`: the listener copies the entry's host-key settings into its own
+  configuration (known-hosts files and a `RevokedHostKeys` file, nothing
+  else) and refuses what it cannot copy exactly: a `KnownHostsCommand`, or a
+  known-hosts path with a space in it.

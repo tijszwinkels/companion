@@ -387,6 +387,34 @@ export async function accepting(port: number): Promise<void> {
   }
 }
 
+/** The integration guide (integrations/linked-desktop/README.md). */
+export const guidePath = join(root, 'integrations/linked-desktop/README.md');
+
+/**
+ * A `text` code block of the guide, by its first line, as lines. The tests
+ * use the guide's own text, so what is documented is what is tested.
+ */
+export async function guideBlock(firstLine: string): Promise<string[]> {
+  const guide = await readFile(guidePath, 'utf8');
+  const start = guide.indexOf('```text\n' + firstLine + '\n');
+  assert.ok(start >= 0, `the guide has a block starting with ${firstLine}`);
+  const body = guide.slice(start + '```text\n'.length);
+  return body.slice(0, body.indexOf('\n```')).split('\n');
+}
+
+/**
+ * The guide's `Match Address 127.0.0.1,::1` block for the device's sshd,
+ * with `you` replaced by `user` and the key file by `authorizedKeys`.
+ */
+export async function deviceMatchBlock(user: string, authorizedKeys: string): Promise<string[]> {
+  const block = await guideBlock('Match Address 127.0.0.1,::1');
+  return block.map((line) =>
+    line
+      .replace(/^(\s*AllowUsers) you$/, `$1 ${user}`)
+      .replace(/^(\s*AuthorizedKeysFile) .*$/, `$1 ${authorizedKeys}`),
+  );
+}
+
 /**
  * The whole rig: the stand-in device behind a real sshd, the relay in front
  * of it, and the server's ssh configuration. The relay is open unless
@@ -428,6 +456,7 @@ export async function linkedRig(
     { mode: 0o600 },
   );
 
+  const user = (await run('id', ['-un'])).stdout.trim();
   const sshdPort = await freePort();
   const sshdConfig = join(keys, 'sshd_config');
   await writeFile(
@@ -445,15 +474,9 @@ export async function linkedRig(
       'KbdInteractiveAuthentication no',
       'AuthenticationMethods publickey',
       'LogLevel ERROR',
-      // The guide's block for connections arriving on the device's loopback.
-      'Match Address 127.0.0.1,::1',
-      '    AuthenticationMethods publickey',
-      '    PasswordAuthentication no',
-      '    KbdInteractiveAuthentication no',
-      `    AuthorizedKeysFile ${authorizedKeys}`,
-      '    DisableForwarding yes',
-      '    PermitTTY no',
-      '    PermitUserRC no',
+      // The guide's block for connections arriving on the device's loopback,
+      // as the guide prints it, with this test's user and key file.
+      ...(await deviceMatchBlock(user, authorizedKeys)),
       '',
     ].join('\n'),
   );
@@ -488,7 +511,7 @@ export async function linkedRig(
       `Host ${linkedHost}`,
       '  HostName 127.0.0.1',
       `  Port ${relay.port}`,
-      `  User ${(await run('id', ['-un'])).stdout.trim()}`,
+      `  User ${user}`,
       `  IdentityFile ${clientKey}`,
       '  IdentitiesOnly yes',
       `  HostKeyAlias ${linkedHost}`,

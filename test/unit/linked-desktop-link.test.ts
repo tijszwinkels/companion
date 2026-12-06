@@ -537,3 +537,37 @@ test('a Host entry that does not lead to loopback is refused at start', async (c
   });
   await assert.rejects(unknown.start(), /leads to "no-such-entry"/);
 });
+
+test('a stuck helper of the SSH configuration is ended with ssh -G', async (context) => {
+  const rig = await linkedRig(context);
+  const { writeFile, readFile } = await import('node:fs/promises');
+
+  // `Match exec` runs a helper while ssh reads its configuration; this one
+  // never finishes. The marker tells its process apart.
+  const marker = '61.4321';
+  const config = join(rig.keys, 'config-stuck');
+  const original = await readFile(rig.sshConfig, 'utf8');
+  await writeFile(config, `Match exec "sleep ${marker}"\n  User nobody\n\n${original}`);
+  const ssh = join(rig.serverPrograms, 'ssh-stuck');
+  await writeFile(ssh, `#!/bin/sh\nexec /usr/bin/ssh -F '${config}' "$@"\n`, { mode: 0o755 });
+
+  const runtime = await mkdtemp(join(rig.directory, 'rt-'));
+  const link = new DesktopLink({ host: linkedHost, runtimeDirectory: runtime, ssh, log: () => {} });
+  const started = await timed(link.start());
+  assert.match(String(started.error), /did not answer within 5 s/);
+  assert.ok(started.ms < 7000, `${started.ms} ms`);
+
+  // The helper went with it. Only processes that run the helper count: the
+  // command line of whoever started this test may name the marker too.
+  const helpers = async () => {
+    const found: number[] = [];
+    for (const pid of await processesNaming(marker)) {
+      const commandLine = await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '');
+      if (commandLine.startsWith('sleep\u0000') || commandLine.includes('-c\u0000sleep ')) {
+        found.push(pid);
+      }
+    }
+    return found;
+  };
+  await eventually(async () => (await helpers()).length === 0, 5000, 'the helper to end');
+});

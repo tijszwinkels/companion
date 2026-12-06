@@ -12,7 +12,8 @@
  * (HostName 127.0.0.1, Port), which user and key to use, and which host key
  * to expect (HostKeyAlias, known_hosts). It is read once, at start, with
  * `ssh -G` (`checkResolvedConfiguration`): it must lead to this machine's
- * loopback without a proxy. From its answer only those settings are copied
+ * loopback without a proxy. From its answer only those settings (and a
+ * RevokedHostKeys file; a KnownHostsCommand is refused) are copied
  * into a private configuration file (`privateConfiguration`), and every ssh
  * of the link reads that file alone (`-F`): nothing else of the user's or
  * the system's SSH configuration applies (no SendEnv or SetEnv, no
@@ -150,6 +151,8 @@ export interface LinkConfiguration {
   hostKeyAlias: string | undefined;
   userKnownHostsFiles: string[];
   globalKnownHostsFiles: string[];
+  /** Host keys that must never be trusted again (RevokedHostKeys). */
+  revokedHostKeys: string | undefined;
 }
 
 /**
@@ -210,7 +213,31 @@ export function checkResolvedConfiguration(host: string, output: string): LinkCo
     hostKeyAlias: one('hostkeyalias'),
     userKnownHostsFiles: fileList('userknownhostsfile'),
     globalKnownHostsFiles: fileList('globalknownhostsfile'),
+    revokedHostKeys: one('revokedhostkeys'),
   };
+
+  // A command that supplies host keys cannot be copied as a plain value,
+  // and leaving it out would change which keys are trusted: refused.
+  const knownHostsCommand = one('knownhostscommand');
+  if (knownHostsCommand !== undefined && knownHostsCommand !== 'none') {
+    throw Error(`--linked-desktop ${host}: the Host entry must not use a KnownHostsCommand`);
+  }
+
+  // `ssh -G` prints the known-hosts files on one line, expanded to absolute
+  // paths and without quotes, so a path with a space in it cannot be told
+  // apart from two paths. Every part must be an absolute path; a split one
+  // leaves a part that is not, and the configuration is refused.
+  for (const file of [
+    ...configuration.userKnownHostsFiles,
+    ...configuration.globalKnownHostsFiles,
+  ]) {
+    if (!file.startsWith('/')) {
+      throw Error(
+        `--linked-desktop ${host}: the known-hosts files of the Host entry cannot be told ` +
+          'apart (a path with a space?); use paths without spaces',
+      );
+    }
+  }
 
   const values = [
     configuration.identitiesOnly,
@@ -223,6 +250,9 @@ export function checkResolvedConfiguration(host: string, output: string): LinkCo
   }
   if (configuration.user !== undefined) {
     values.push(configuration.user);
+  }
+  if (configuration.revokedHostKeys !== undefined) {
+    values.push(configuration.revokedHostKeys);
   }
   for (const value of values) {
     if (!plainValue.test(value)) {
@@ -257,6 +287,9 @@ export function privateConfiguration(host: string, configuration: LinkConfigurat
   }
   if (configuration.globalKnownHostsFiles.length > 0) {
     lines.push(`  GlobalKnownHostsFile ${configuration.globalKnownHostsFiles.join(' ')}`);
+  }
+  if (configuration.revokedHostKeys !== undefined && configuration.revokedHostKeys !== 'none') {
+    lines.push(`  RevokedHostKeys ${configuration.revokedHostKeys}`);
   }
   return lines.join('\n') + '\n';
 }

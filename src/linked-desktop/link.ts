@@ -35,7 +35,7 @@
  * itself: nothing is left running.
  */
 
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -188,20 +188,59 @@ export class DesktopLink extends EventEmitter {
    * ordinary entry for the laptop must not send the link somewhere else.
    */
   private async checkHostEntry(): Promise<void> {
-    const output = await new Promise<string>((resolve, reject) => {
-      execFile(
-        this.ssh,
-        resolveArguments(this.host),
-        { timeout: 5000, maxBuffer: 1024 * 1024, env: sshEnvironment() },
-        (error, stdout, stderr) => {
-          if (error) {
-            reject(Error(`--linked-desktop: ssh -G ${this.host} failed: ${tail(stderr)}`));
-          } else {
-            resolve(stdout);
-          }
-        },
-      );
+    // `ssh -G` may run helpers of the configuration (`Match exec`). It runs
+    // in a process group of its own, and on its time limit the whole group
+    // is killed, so a stuck helper is not left behind.
+    const child = spawn(this.ssh, resolveArguments(this.host), {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: sshEnvironment(),
+      detached: true,
     });
+
+    let output = '';
+    let errors = '';
+    let tooLong = false;
+    child.stdout!.setEncoding('utf8');
+    child.stdout!.on('data', (text: string) => {
+      output += text;
+      if (output.length > 1024 * 1024) {
+        tooLong = true;
+        killGroup();
+      }
+    });
+    child.stderr!.setEncoding('utf8');
+    child.stderr!.on('data', (text: string) => {
+      errors = (errors + text).slice(-4 * errorTailCharacters);
+    });
+
+    let timedOut = false;
+    const killGroup = () => {
+      try {
+        process.kill(-child.pid!, 'SIGKILL');
+      } catch {
+        // The group has already ended.
+      }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+    }, 5000);
+
+    const code = await new Promise<number | null>((resolve) => {
+      child.once('error', (error) => {
+        errors = error.message;
+        resolve(null);
+      });
+      child.once('close', (status) => resolve(status));
+    });
+    clearTimeout(timer);
+
+    if (timedOut) {
+      throw Error(`--linked-desktop: ssh -G ${this.host} did not answer within 5 s`);
+    }
+    if (code !== 0 || tooLong) {
+      throw Error(`--linked-desktop: ssh -G ${this.host} failed: ${tail(errors)}`);
+    }
     this.configuration = checkResolvedConfiguration(this.host, output);
   }
 

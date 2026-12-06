@@ -197,7 +197,9 @@ test('the ssh command lines end with -- HOST WORD and keep the device honest', (
       'identityfile ~/.ssh/id_ed25519',
       'identitiesonly yes',
       'hostkeyalias companion-device',
-      'userknownhostsfile ~/.ssh/known_hosts ~/.ssh/known_hosts2',
+      // ssh -G prints these expanded to absolute paths.
+      'userknownhostsfile /home/you/.ssh/known_hosts /home/you/.ssh/known_hosts2',
+      'revokedhostkeys /home/you/.ssh/revoked_host_keys',
       'globalknownhostsfile /etc/ssh/ssh_known_hosts',
       'sendenv COMPANION_LLM_API_KEY',
       'setenv SECRET=1',
@@ -216,11 +218,32 @@ test('the ssh command lines end with -- HOST WORD and keep the device honest', (
       '  IdentityFile ~/.ssh/companion-listener',
       '  IdentityFile ~/.ssh/id_ed25519',
       '  HostKeyAlias companion-device',
-      '  UserKnownHostsFile ~/.ssh/known_hosts ~/.ssh/known_hosts2',
+      '  UserKnownHostsFile /home/you/.ssh/known_hosts /home/you/.ssh/known_hosts2',
       '  GlobalKnownHostsFile /etc/ssh/ssh_known_hosts',
+      '  RevokedHostKeys /home/you/.ssh/revoked_host_keys',
       '',
     ].join('\n'),
   );
+
+  // A command supplying host keys cannot be copied: refused. A known-hosts
+  // path with a space (printed unquoted, so split) is refused too.
+  const base = ['hostname 127.0.0.1', 'port 22'];
+  assert.throws(
+    () =>
+      checkResolvedConfiguration('d', resolved([...base, 'knownhostscommand /bin/hostkeys %H'])),
+    /must not use a KnownHostsCommand/,
+  );
+  checkResolvedConfiguration('d', resolved([...base, 'knownhostscommand none']));
+  for (const line of [
+    'userknownhostsfile /run/private path/device /home/you/.ssh/known_hosts',
+    'globalknownhostsfile /etc/ssh/known hosts',
+  ]) {
+    assert.throws(
+      () => checkResolvedConfiguration('d', resolved([...base, line])),
+      /cannot be told apart/,
+      line,
+    );
+  }
 
   // A value that would not read back as one value is refused.
   for (const line of ['user a b', 'identityfile "x"', 'hostkeyalias a#b', 'user x\\y']) {
@@ -496,4 +519,71 @@ test('typing through the link: known not connected is skipped; a lost Return is 
     lines.some((line) => /Return may already have been pressed/.test(line)),
     lines.join('\n'),
   );
+});
+
+test('a Return ended by the listener itself is still reported as perhaps pressed', async () => {
+  const lines: string[] = [];
+  const log = (stage: string, detail: string) => lines.push(`${stage} ${detail}`);
+  const windowJson = JSON.stringify({
+    address: frame.screenshot.window.address,
+    class: 'editor',
+    title: 'Document',
+    at: [0, 0],
+    size: [100, 100],
+    monitor: 0,
+    mapped: true,
+    hidden: false,
+  });
+  const controller = new AbortController();
+  let returnAsked!: () => void;
+  const asked = new Promise<void>((resolve) => {
+    returnAsked = resolve;
+  });
+
+  // Return goes out and its answer never comes; the listener gives up
+  // (its deadline, a pause or shutdown).
+  const silent = {
+    runFor: () => async (file: string, args: string[], callSignal: AbortSignal) => {
+      if (file === 'hyprctl') {
+        return Buffer.from(windowJson);
+      }
+      if (args[0] === '-k') {
+        returnAsked();
+        return new Promise<Buffer>((_resolve, reject) => {
+          callSignal.addEventListener('abort', () => reject(callSignal.reason), { once: true });
+        });
+      }
+      return Buffer.alloc(0);
+    },
+  } as unknown as DesktopLink;
+
+  const enter = new TypingThroughLink(new EnterTextToApplication(log), true, silent, log);
+  const done = enter.process({ ...frame, utterance: 'go' }, controller.signal);
+  await asked;
+  controller.abort(Error('the listener gave up'));
+  await assert.rejects(done, DeliveryInterruptedError);
+  assert.ok(
+    lines.some((line) => /the listener gave up; Return may already have been pressed/.test(line)),
+    lines.join('\n'),
+  );
+
+  // A Return the device refused (another window in front) is not "perhaps".
+  lines.length = 0;
+  const refused = {
+    runFor: () => async (file: string, args: string[]) => {
+      if (file === 'hyprctl') {
+        return Buffer.from(windowJson);
+      }
+      if (args[0] === '-k') {
+        throw new LinkedDeviceError('wtype on the linked device: another window is in front');
+      }
+      return Buffer.alloc(0);
+    },
+  } as unknown as DesktopLink;
+  const refusedEnter = new TypingThroughLink(new EnterTextToApplication(log), true, refused, log);
+  await assert.rejects(
+    refusedEnter.process({ ...frame, utterance: 'go' }, signal()),
+    DeliveryInterruptedError,
+  );
+  assert.ok(!lines.some((line) => /Return may already/.test(line)), lines.join('\n'));
 });

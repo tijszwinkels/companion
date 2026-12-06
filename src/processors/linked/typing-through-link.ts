@@ -29,7 +29,11 @@
 import type { Activity } from '../../core/activity.ts';
 import type { DeliveryControl } from '../../core/delivery-control.ts';
 import { DeliveryInterruptedError } from '../../core/delivery-error.ts';
-import { LinkUnavailableError, linkNotConnected } from '../../linked-desktop/errors.ts';
+import {
+  LinkedDeviceError,
+  LinkUnavailableError,
+  linkNotConnected,
+} from '../../linked-desktop/errors.ts';
 import type { Log, UserSensorFrame, UserSensorProcessor } from '../../core/frame.ts';
 import type { UserSensorRouter } from '../../core/router.ts';
 import type { DesktopLink } from '../../linked-desktop/link.ts';
@@ -66,11 +70,44 @@ export class TypingThroughLink implements UserSensorProcessor {
   }
 
   async process(frame: UserSensorFrame, signal: AbortSignal): Promise<void> {
+    // Whether a Return request went out and no answer from the device came
+    // back: then Return may have been pressed, whatever ended the wait (the
+    // link dropped, or the listener's own deadline or a pause ended it).
+    let returnUnanswered = false;
+    const linkRun = this.link.runFor(frame.screenshot.window.address);
+    const run = async (
+      file: string,
+      args: string[],
+      callSignal: AbortSignal,
+      maxBuffer?: number,
+    ) => {
+      const isReturn = file === 'wtype' && args[0] === '-k';
+      if (isReturn) {
+        returnUnanswered = true;
+      }
+      try {
+        const answer = await linkRun(file, args, callSignal, maxBuffer);
+        if (isReturn) {
+          returnUnanswered = false;
+        }
+        return answer;
+      } catch (error) {
+        // The device answered (it refused, or wtype failed): known not
+        // pressed. Or the request never left (the link was down already).
+        const answered = error instanceof LinkedDeviceError;
+        const neverSent = error instanceof LinkUnavailableError && error.request === undefined;
+        if (isReturn && (answered || neverSent)) {
+          returnUnanswered = false;
+        }
+        throw error;
+      }
+    };
+
     try {
       await typeIntoCapturedWindow(frame, signal, {
         log: this.log,
         preview: false,
-        run: this.link.runFor(frame.screenshot.window.address),
+        run,
         activity: this.activity,
         delivery: this.dependencies.delivery,
         pressEnter: this.pressEnter,
@@ -91,9 +128,8 @@ export class TypingThroughLink implements UserSensorProcessor {
       // device or the link reported, for example that another window was in
       // front and nothing was typed, or that Return may have been pressed.
       if (error instanceof DeliveryInterruptedError && error.cause instanceof Error) {
-        const cause = error.cause;
-        let detail = cause.message;
-        if (cause instanceof LinkUnavailableError && cause.request === 'key-return') {
+        let detail = error.cause.message;
+        if (returnUnanswered) {
           detail += '; Return may already have been pressed';
         }
         this.log('linked', `Typing on the linked device: ${detail}`, frame.id);
