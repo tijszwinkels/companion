@@ -158,6 +158,14 @@ export type Log = (stage: string, detail: string, frameId?: number) => void;
  */
 export interface ScreenlessProcessor extends UserSensorProcessor {
   readonly screenless: true;
+  /**
+   * Set only by a processor that answers its prefixes for frames without a
+   * screenshot while another processor, which needs one, owns the same
+   * prefixes for frames with one (the linked desktop's TypingWithoutLink;
+   * see `UserSensorRouter`). Without it a repeated prefix is refused, as
+   * always.
+   */
+  readonly sharesPrefixesWithoutScreenshot?: true;
   // Function properties, not methods: strict parameter checks then reject an
   // implementation that accepts only frames with a screenshot.
   process: (frame: SensorFrame, signal: AbortSignal, route?: IntentMode) => Promise<void>;

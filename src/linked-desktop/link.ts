@@ -8,8 +8,10 @@
  *
  * Lifetime and ownership:
  *
- * - `start()` makes a private directory for the connection's socket and
- *   starts keeping the connection: it starts the shared connection (an
+ * - `start()` checks where the `Host` entry leads (`ssh -G`: only to this
+ *   machine's loopback, the device's forwarded port, and through no proxy),
+ *   makes a private directory for the connection's socket and starts
+ *   keeping the connection: it starts the shared connection (an
  *   `ssh -M` child process running the device's `hold` request), waits for
  *   its ready line, and when it ends starts it again after a short delay
  *   (1, 2, 4, then every 5 seconds). It never waits for the device: the
@@ -18,7 +20,9 @@
  *   `not connected` otherwise. Every change is logged once.
  * - `run` is a `RunCommand` (src/system/command.ts): the desktop code calls
  *   it with a program and its arguments, as it would call the program
- *   locally. Each call becomes one request (requests.ts), one short-lived
+ *   locally. `runFor(window)` is the same for typing into one window: the
+ *   device checks that window is in front right before each keystroke
+ *   request (`run` refuses typing). Each call becomes one request (requests.ts), one short-lived
  *   `ssh` child through the shared connection, bounded by the caller's signal
  *   and by the request's own time limit. On cancellation the child is killed
  *   and waited for; no request outlives its call.
@@ -31,7 +35,7 @@
  * itself: nothing is left running.
  */
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -39,7 +43,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { LinkedDeviceError, LinkUnavailableError, linkNotConnected } from './errors.ts';
 import { linkRequestFor } from './requests.ts';
-import { checkHostAlias, masterArguments, requestArguments } from './ssh-arguments.ts';
+import {
+  checkHostAlias,
+  checkResolvedConfiguration,
+  masterArguments,
+  requestArguments,
+  resolveArguments,
+} from './ssh-arguments.ts';
 
 /** What the device's `hold` request prints once the connection is usable. */
 export const readyLine = 'companion-link ready';
@@ -113,8 +123,10 @@ export class DesktopLink extends EventEmitter {
     return this.currentState === 'connected';
   }
 
-  /** Make the private socket directory and start keeping the connection. */
+  /** Check the Host entry, make the socket directory, start keeping the connection. */
   async start(): Promise<void> {
+    await this.checkHostEntry();
+
     // mkdtemp creates the directory with mode 0700. A new name per start
     // means a socket left by a crashed listener can never be in the way.
     this.controlDirectory = await mkdtemp(join(this.options.runtimeDirectory, 'companion-link-'));
@@ -142,6 +154,38 @@ export class DesktopLink extends EventEmitter {
     signal: AbortSignal,
     maxBuffer = defaultMaximumAnswerBytes,
   ): Promise<Buffer> => this.request(file, args, signal, maxBuffer);
+
+  /** `run` for keyboard requests into `window` (see the module comment). */
+  runFor(
+    window: string,
+  ): (file: string, args: string[], signal: AbortSignal, maxBuffer?: number) => Promise<Buffer> {
+    return (file, args, signal, maxBuffer = defaultMaximumAnswerBytes) =>
+      this.request(file, args, signal, maxBuffer, window);
+  }
+
+  /**
+   * Ask ssh where the Host entry leads (`ssh -G` only reads configuration,
+   * it does not connect) and refuse anything but the device's forwarded
+   * port on this machine's loopback, reached without a proxy: a typo or an
+   * ordinary entry for the laptop must not send the link somewhere else.
+   */
+  private async checkHostEntry(): Promise<void> {
+    const output = await new Promise<string>((resolve, reject) => {
+      execFile(
+        this.ssh,
+        resolveArguments(this.host),
+        { timeout: 5000, maxBuffer: 1024 * 1024 },
+        (error, stdout, stderr) => {
+          if (error) {
+            reject(Error(`--linked-desktop: ssh -G ${this.host} failed: ${tail(stderr)}`));
+          } else {
+            resolve(stdout);
+          }
+        },
+      );
+    });
+    checkResolvedConfiguration(this.host, output);
+  }
 
   /** End the shared connection and remove the socket directory. */
   async close(): Promise<void> {
@@ -294,9 +338,10 @@ export class DesktopLink extends EventEmitter {
     args: string[],
     signal: AbortSignal,
     maxBuffer: number,
+    window?: string,
   ): Promise<Buffer> {
     // Refused calls never reach the link (requests.ts).
-    const request = linkRequestFor(file, args);
+    const request = linkRequestFor(file, args, window);
     signal.throwIfAborted();
 
     if (!this.connected) {
@@ -346,24 +391,38 @@ export class DesktopLink extends EventEmitter {
     // only when the link is found dead. Dropping our ends also ends the
     // request's input on the device, so typing stops there (entry script).
     let killed = false;
+    let exited = false;
+    let settle: (ended: { code: number | null; failure?: Error }) => void = () => {};
+    const ended = new Promise<{ code: number | null; failure?: Error }>((resolve) => {
+      settle = resolve;
+    });
+    let exitCode: number | null = null;
+
     const kill = () => {
       killed = true;
       child.kill('SIGKILL');
+      // Already exited, but its pipes are still held: settle now.
+      if (exited) {
+        settle({ code: exitCode });
+      }
     };
+
+    child.once('error', (failure) => settle({ code: null, failure }));
+    child.once('exit', (code) => {
+      exited = true;
+      exitCode = code;
+      if (killed || tooLong) {
+        settle({ code });
+      }
+    });
+    child.once('close', (code) => settle({ code }));
+
     deadline.addEventListener('abort', kill, { once: true });
     if (deadline.aborted) {
       kill();
     }
 
-    const ended = await new Promise<{ code: number | null; failure?: Error }>((resolve) => {
-      child.once('error', (failure) => resolve({ code: null, failure }));
-      child.once('exit', (code) => {
-        if (killed || tooLong) {
-          resolve({ code });
-        }
-      });
-      child.once('close', (code) => resolve({ code }));
-    });
+    const outcome = await ended;
     deadline.removeEventListener('abort', kill);
     child.stdin!.destroy();
     child.stdout!.destroy();
@@ -376,17 +435,17 @@ export class DesktopLink extends EventEmitter {
     if (limit.aborted) {
       throw new LinkUnavailableError(`no answer within ${request.timeLimitMs / 1000} s`);
     }
-    if (ended.failure) {
-      throw new LinkUnavailableError(ended.failure.message);
+    if (outcome.failure) {
+      throw new LinkUnavailableError(outcome.failure.message);
     }
     if (tooLong) {
       throw new LinkedDeviceError(`${file}: the linked device's answer is too long`);
     }
-    if (ended.code === sshFailureStatus) {
+    if (outcome.code === sshFailureStatus) {
       throw new LinkUnavailableError(tail(errors) || 'ssh failed');
     }
-    if (ended.code !== 0) {
-      const detail = tail(errors) || `exit status ${ended.code}`;
+    if (outcome.code !== 0) {
+      const detail = tail(errors) || `exit status ${outcome.code}`;
       throw new LinkedDeviceError(`${file} on the linked device: ${detail}`);
     }
 

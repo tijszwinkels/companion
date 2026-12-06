@@ -30,13 +30,20 @@ StartLimitIntervalSec=0
 Type=simple
 # -N: no command on the server, only the forward. ExitOnForwardFailure: exit
 # (and be restarted) when the server's port cannot be bound, instead of
-# running on without a forward. ServerAlive: a dead connection is noticed
-# within about 15 seconds, and the forward closes with it. The forward binds
-# the server's loopback only, and leads to this computer's loopback only.
+# running on without a forward. ConnectTimeout: a server that accepts the
+# connection but does not answer fails within 10 seconds. ServerAlive: a
+# dead connection is noticed within about 15 seconds, and the forward closes
+# with it. ControlMaster/ControlPath: a connection of its own, never one
+# shared with other ssh processes, so stopping this service really closes
+# the forward. The forward binds the server's loopback only, and leads to
+# this computer's loopback only.
 ExecStart=/usr/bin/ssh -N -T \
     -o BatchMode=yes \
     -o StrictHostKeyChecking=yes \
     -o ExitOnForwardFailure=yes \
+    -o ConnectTimeout=10 \
+    -o ControlMaster=no \
+    -o ControlPath=none \
     -o ServerAliveInterval=5 \
     -o ServerAliveCountMax=3 \
     -R 127.0.0.1:22022:127.0.0.1:22 \

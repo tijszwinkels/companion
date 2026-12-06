@@ -27,6 +27,8 @@ export class TypingWithoutLink implements ScreenlessProcessor {
   readonly label = `Not typed: ${linkNotConnected}`;
   readonly name = 'TYPING_WITHOUT_LINK';
   readonly screenless = true;
+  // Shares "insert" and "enter" with the typing processors (router.ts).
+  readonly sharesPrefixesWithoutScreenshot = true;
   readonly prefixes = ['insert', 'enter'];
   // "insert" alone is refused with the same reason, not as an empty command.
   readonly acceptsEmptyPrefix = true;

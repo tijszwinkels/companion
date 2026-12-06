@@ -10,9 +10,9 @@
  *
  * On a linked desktop (`--linked-desktop`, `linkedDesktop` below) "insert …"
  * and "enter …" type into the application in front on the linked device
- * instead: SEND_TEXT_TO_APPLICATION and ENTER_TEXT_TO_APPLICATION run their
- * programs through the link, and need the device's screenshot taken at the
- * end of speech. A frame without one (the link was down) goes to
+ * instead: SEND_TEXT_TO_APPLICATION and ENTER_TEXT_TO_APPLICATION
+ * (TypingThroughLink) run their programs through the link, and need the
+ * device's screenshot taken at the end of speech. A frame without one (the link was down) goes to
  * TypingWithoutLink, which refuses with the reason. The two typing
  * processors are the only ones here that read a screenshot.
  */
@@ -21,7 +21,7 @@ import type { Activity } from '../../core/activity.ts';
 import type { Log } from '../../core/frame.ts';
 import type { UserSensorRouter } from '../../core/router.ts';
 import type { AgentSessions } from '../../agents/sessions.ts';
-import type { RunCommand } from '../../sensors/screen/capture.ts';
+import type { DesktopLink } from '../../linked-desktop/link.ts';
 import { AgentChoiceIntents } from '../../agents/choice-intents.ts';
 import { CloseAgentSession } from '../close-agent-session.ts';
 import { ContinueOpenAgentConversation } from '../continue-open-agent-conversation.ts';
@@ -32,6 +32,7 @@ import { LabelPreviousCorrect } from '../label-previous-correct.ts';
 import { LabelPreviousIncorrect } from '../label-previous-incorrect.ts';
 import { PopOutSession } from '../pop-out-session.ts';
 import { SendTextToApplication } from '../send-text-to-application.ts';
+import { TypingThroughLink } from '../linked/typing-through-link.ts';
 import { TypingWithoutLink } from '../linked/typing-without-link.ts';
 import { QuickQuestion } from '../quick-question.ts';
 import { StartClaudeCodeSession } from '../start-claude-code-session.ts';
@@ -49,19 +50,23 @@ export function subscribeHeadlessProcessors(
     /** Whether an intent model classifies utterances (`--intent-model`). */
     intentModel: boolean;
     /**
-     * A linked desktop: the link's `run`, through which the typing
-     * processors run their programs on the device. Absent: no desktop.
+     * A linked desktop: the link through which the typing processors run
+     * their programs on the device. Absent: no desktop.
      */
-    linkedDesktop?: { run: RunCommand };
+    linkedDesktop?: DesktopLink;
   },
 ): void {
   const { sessions, log, activity } = options;
   const preview = false;
 
   if (options.linkedDesktop) {
-    const run = options.linkedDesktop.run;
-    new SendTextToApplication(log, preview, run, activity).subscribe(router);
-    new EnterTextToApplication(log, preview, run, activity).subscribe(router);
+    const link = options.linkedDesktop;
+    // The local programs of these templates are never run: only their
+    // identity, instruction and delivery queue are used.
+    const send = new SendTextToApplication(log, preview, undefined, activity);
+    const enter = new EnterTextToApplication(log, preview, undefined, activity);
+    new TypingThroughLink(send, false, link, log, activity).subscribe(router);
+    new TypingThroughLink(enter, true, link, log, activity).subscribe(router);
     new TypingWithoutLink(log, activity).subscribe(router);
   } else {
     new TypingWithoutDesktop(log, activity).subscribe(router);

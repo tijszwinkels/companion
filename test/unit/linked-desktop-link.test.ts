@@ -74,7 +74,7 @@ function typeOnDevice(link: DesktopLink, text: string, signal = new AbortControl
     text,
     windowAddress,
     signal,
-    link.run,
+    link.runFor(windowAddress),
     () => true,
     () => {
       marks.started = true;
@@ -137,7 +137,7 @@ test('connected: screenshot and typing run on the device; hostile text stays tex
     'next',
     windowAddress,
     new AbortController().signal,
-    link.run,
+    link.runFor(windowAddress),
     () => true,
     () => {},
     true,
@@ -149,17 +149,16 @@ test('connected: screenshot and typing run on the device; hostile text stays tex
   const programs = (await rig.calls())
     .map((call) => call.program)
     .filter((name) => name !== 'systemctl');
+  // The screenshot: window, monitors, grim, window. Each keyboard action:
+  // the listener's focus check, then the device's own check and wtype.
   assert.deepEqual(programs, [
     'hyprctl',
     'hyprctl',
     'grim',
     'hyprctl',
-    'hyprctl',
-    'wtype',
-    'hyprctl',
-    'wtype',
-    'hyprctl',
-    'wtype',
+    ...['hyprctl', 'hyprctl', 'wtype'],
+    ...['hyprctl', 'hyprctl', 'wtype'],
+    ...['hyprctl', 'hyprctl', 'wtype'],
   ]);
 });
 
@@ -325,16 +324,6 @@ test('caller cancellation and the time bounds end every request', async (context
   // check, before typing anything.
   await rig.control({});
   rig.relay.freeze();
-  const silentShot = await timed(screen.capture(new AbortController().signal));
-  assert.ok(silentShot.error instanceof ScreenUnavailableError, String(silentShot.error));
-  assert.match((silentShot.error as Error).message, /no answer in time/);
-  assert.ok(silentShot.ms < 6000, `${silentShot.ms} ms`);
-
-  const silentTyping = typeOnDevice(link, 'never typed');
-  const typed = await timed(silentTyping.result);
-  assert.ok(typed.error !== undefined && typed.ms < 6000);
-  assert.equal(silentTyping.marks.started, false);
-
   // A request without any deadline of its own: the link's bound ends it.
   const unbounded = await timed(
     link.run('hyprctl', ['-j', 'monitors'], new AbortController().signal),
@@ -342,6 +331,17 @@ test('caller cancellation and the time bounds end every request', async (context
   assert.ok(unbounded.error instanceof LinkUnavailableError, String(unbounded.error));
   assert.match((unbounded.error as Error).message, /no answer within 10 s/);
   assert.ok(unbounded.ms < 11_000);
+
+  const silentShot = await timed(screen.capture(new AbortController().signal));
+  assert.ok(silentShot.error instanceof ScreenUnavailableError, String(silentShot.error));
+  // By now the shared connection may have noticed the silence itself.
+  assert.match((silentShot.error as Error).message, /no answer in time|not connected/);
+  assert.ok(silentShot.ms < 6000, `${silentShot.ms} ms`);
+
+  const silentTyping = typeOnDevice(link, 'never typed');
+  const typed = await timed(silentTyping.result);
+  assert.ok(typed.error !== undefined && typed.ms < 6000);
+  assert.equal(silentTyping.marks.started, false);
 
   // The shared connection notices the silence by itself.
   await notConnected(link);
@@ -362,8 +362,13 @@ test('refused programs and device failures', async (context) => {
     /Not available through the linked desktop: sh with 2 arguments/,
   );
   await assert.rejects(
-    link.run('wtype', ['-d', '1', '--', 'a\nb'], new AbortController().signal),
+    link.runFor(windowAddress)('wtype', ['-d', '1', '--', 'a\nb'], new AbortController().signal),
     /control character/,
+  );
+  // Typing needs the window it is for.
+  await assert.rejects(
+    link.run('wtype', ['-d', '1', '--', 'hello'], new AbortController().signal),
+    /no window to type into/,
   );
   assert.deepEqual(await rig.calls(), []);
 
@@ -428,4 +433,79 @@ test('closing, or a crash, leaves no ssh process behind', async (context) => {
     20_000,
     'hold to end',
   );
+});
+
+test('typing goes only into the window it is for, checked on the device', async (context) => {
+  const rig = await linkedRig(context);
+  const { link } = await startLink(context, rig);
+  await connected(link);
+
+  // As if the user switched windows after the listener's own focus check:
+  // the device sees another window in front and types nothing.
+  await assert.rejects(
+    link.runFor('0xabcdef')('wtype', ['-d', '1', '--', 'misplaced'], new AbortController().signal),
+    (error: Error) =>
+      error instanceof LinkedDeviceError && /another window is in front/.test(error.message),
+  );
+  await assert.rejects(
+    link.runFor('0xabcdef')('wtype', ['-k', 'Return'], new AbortController().signal),
+    /another window is in front/,
+  );
+  assert.equal(await rig.typed(), '');
+  assert.equal(link.connected, true);
+});
+
+test('a request never opens a connection of its own', async (context) => {
+  const rig = await linkedRig(context);
+  const { link, runtime } = await startLink(context, rig);
+  await connected(link);
+
+  // The shared connection's socket disappears while the link still counts
+  // as connected: the request fails instead of connecting by itself.
+  const { readdir, rm } = await import('node:fs/promises');
+  const [directory] = (await readdir(runtime)).filter((name) => name.startsWith('companion-link-'));
+  await rm(join(runtime, directory, 's'));
+  const calls = (await rig.calls()).length;
+
+  const result = await timed(link.run('hyprctl', ['-j', 'monitors'], new AbortController().signal));
+  assert.ok(result.error instanceof LinkUnavailableError, String(result.error));
+  assert.equal((await rig.calls()).length, calls, 'the device was not reached');
+});
+
+test('a Host entry that does not lead to loopback is refused at start', async (context) => {
+  const rig = await linkedRig(context);
+  const { writeFile, readFile } = await import('node:fs/promises');
+
+  const cases: [string, RegExp][] = [
+    ['  HostName 192.0.2.7', /leads to "192.0.2.7"/],
+    ['  HostName 127.0.0.1\n  ProxyJump jump.example', /must not use a proxy/],
+    ['  HostName 127.0.0.1\n  ProxyCommand nc %h %p', /must not use a proxy/],
+  ];
+  for (const [entry, message] of cases) {
+    const config = join(rig.keys, `config-${cases.findIndex(([e]) => e === entry)}`);
+    const original = await readFile(rig.sshConfig, 'utf8');
+    await writeFile(config, original.replace('  HostName 127.0.0.1', entry));
+    const ssh = join(rig.serverPrograms, `ssh-${cases.findIndex(([e]) => e === entry)}`);
+    await writeFile(ssh, `#!/bin/sh\nexec /usr/bin/ssh -F '${config}' "$@"\n`, { mode: 0o755 });
+
+    const runtime = await mkdtemp(join(rig.directory, 'rt-'));
+    const link = new DesktopLink({
+      host: linkedHost,
+      runtimeDirectory: runtime,
+      ssh,
+      log: () => {},
+    });
+    await assert.rejects(link.start(), message);
+    assert.deepEqual(await processesNaming(runtime), [], 'nothing was started');
+  }
+
+  // A name without any Host entry resolves to itself: refused too.
+  const runtime = await mkdtemp(join(rig.directory, 'rt-'));
+  const unknown = new DesktopLink({
+    host: 'no-such-entry',
+    runtimeDirectory: runtime,
+    ssh: rig.ssh,
+    log: () => {},
+  });
+  await assert.rejects(unknown.start(), /leads to "no-such-entry"/);
 });

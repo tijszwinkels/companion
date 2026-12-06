@@ -21,14 +21,21 @@
 #   monitors      hyprctl -j monitors
 #   screenshot    input: "SCALE X Y WIDTH HEIGHT\n"
 #                 grim -t png -s SCALE -g "X,Y WIDTHxHEIGHT" -
-#   type          input: "BYTES\n" then exactly BYTES bytes of UTF-8 text
-#                 wtype -d 1 -- TEXT; stops typing when the input ends
-#                 before typing does (the server gave up or the link dropped)
-#   key-return    wtype -k Return
+#   type          input: "WINDOW\n", "BYTES\n", then exactly BYTES bytes of
+#                 UTF-8 text; wtype -d 1 -- TEXT
+#   key-return    input: "WINDOW\n"; wtype -k Return
+#
+# WINDOW is the address of the window the keyboard action is for. Right
+# before typing or pressing Return, the window in front is checked again
+# here; if it is another one, nothing is typed. For both keyboard requests
+# the server keeps the input open until the answer: if it ends earlier (the
+# server gave up, or the link dropped), the keyboard program is stopped.
+# Every program runs with a time limit.
 #
 # Exit status: the program's (255 becomes 1: ssh uses 255 for its own
-# failures), 64 for a refused request or value, 69 when no graphical session
-# is found, 75 when typing was stopped because the input ended early.
+# failures; 124 means its time limit), 64 for a refused request or value,
+# 65 when the window in front is not WINDOW, 69 when no graphical session is
+# found, 75 when a keyboard action was stopped because the input ended early.
 #
 # Programs are found through PATH as sshd sets it; to use another wtype
 # (for example the patched one), set PATH in the forced command:
@@ -39,9 +46,13 @@ umask 077
 export LC_ALL=C
 
 readonly refused_status=64
+readonly other_window_status=65
 readonly no_session_status=69
 readonly stopped_status=75
 readonly maximum_text_bytes=65536
+# Seconds a query (hyprctl, grim) or Return may take on this computer.
+readonly query_seconds=10
+readonly return_seconds=5
 
 refuse() {
   printf 'companion-link: refused: %s\n' "$1" >&2
@@ -66,15 +77,119 @@ case "$request" in
   *) refuse "unknown request" ;;
 esac
 
-# Run a desktop program as one plain command, with its exit status passed
-# on, except 255, which ssh reserves for its own failures.
-run_program() {
-  "$@"
-  local status=$?
+# Pass a program's exit status on, except 255, which ssh reserves for its
+# own failures.
+finish() {
+  local status=$1
   if ((status == 255)); then
     status=1
   fi
+  if ((status == 124)); then
+    printf 'companion-link: the program did not finish in time\n' >&2
+  fi
   exit "$status"
+}
+
+# Run a query program with a time limit; nothing reaches its input.
+run_query() {
+  timeout -k 1 "$query_seconds" "$@" </dev/null
+  finish $?
+}
+
+# Read one line of at most MAX characters into the variable NAME, within
+# ten seconds. A longer line, or none, is refused. `read` takes no more input
+# than the line itself.
+read_line() {
+  # The locals have names no caller uses, so `printf -v` sets the caller's.
+  local read_line_name=$1
+  local read_line_max=$2
+  local read_line_what=$3
+  local read_line_value
+  if ! IFS= read -r -n "$((read_line_max + 1))" -t 10 read_line_value; then
+    refuse "no $read_line_what"
+  fi
+  if ((${#read_line_value} > read_line_max)); then
+    refuse "invalid $read_line_what"
+  fi
+  printf -v "$read_line_name" '%s' "$read_line_value"
+}
+
+# The address of the window in front, from hyprctl's JSON: the line that
+# starts with its "address" key (window titles are JSON strings, so their
+# text can never start a line).
+window_in_front() {
+  local output
+  local line
+  output=$(timeout -k 1 "$query_seconds" hyprctl -j activewindow </dev/null) || return 1
+  while IFS= read -r line; do
+    if [[ $line =~ ^\{?[[:space:]]*\"address\":[[:space:]]*\"(0x[0-9a-fA-F]{1,16})\" ]]; then
+      printf '%s' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done <<<"$output"
+  return 1
+}
+
+# The keyboard action may go ahead only into WINDOW (read from the input).
+check_window_in_front() {
+  local expected=$1
+  local current
+  if ! current=$(window_in_front); then
+    printf 'companion-link: not typed: no window in front\n' >&2
+    exit "$other_window_status"
+  fi
+  if [[ $current != "$expected" ]]; then
+    printf 'companion-link: not typed: another window is in front\n' >&2
+    exit "$other_window_status"
+  fi
+}
+
+# Run a keyboard program while watching the input. It is stopped when the
+# input ends (or anything more arrives) before it finishes, or when it takes
+# longer than LIMIT seconds; a program that does not stop within two seconds
+# of SIGTERM is killed. Background commands read /dev/null unless told
+# otherwise, hence the explicit descriptor, which only the watcher gets.
+run_keyboard() {
+  local limit=$1
+  shift
+
+  "$@" </dev/null &
+  local program=$!
+  exec 3<&0
+  head -c 1 <&3 >/dev/null &
+  local watcher=$!
+  exec 3<&-
+  sleep "$limit" &
+  local timer=$!
+
+  local finished=''
+  wait -n -p finished "$program" "$watcher" "$timer"
+  local status=$?
+
+  if [[ $finished == "$program" ]]; then
+    kill "$watcher" "$timer" 2>/dev/null
+    wait "$watcher" "$timer" 2>/dev/null
+    finish "$status"
+  fi
+
+  # The input ended or the time ran out: stop the program, for sure.
+  kill -TERM "$program" 2>/dev/null
+  local tries=0
+  while kill -0 "$program" 2>/dev/null && ((tries < 20)); do
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  kill -KILL "$program" 2>/dev/null
+  wait "$program" 2>/dev/null
+  kill "$watcher" "$timer" 2>/dev/null
+  wait "$watcher" "$timer" 2>/dev/null
+
+  if [[ $finished == "$timer" ]]; then
+    printf 'companion-link: the keyboard action did not finish in time\n' >&2
+    exit 124
+  fi
+  printf 'companion-link: stopped: the server went away\n' >&2
+  exit "$stopped_status"
 }
 
 if [[ $request == hold ]]; then
@@ -163,26 +278,23 @@ fi
 # ---------------------------------------------------------------------------
 # The requests.
 
+readonly window_pattern='^0x[0-9a-fA-F]{1,16}$'
+
 case "$request" in
   activewindow)
-    run_program hyprctl -j activewindow </dev/null
+    run_query hyprctl -j activewindow
     ;;
 
   monitors)
-    run_program hyprctl -j monitors </dev/null
-    ;;
-
-  key-return)
-    run_program wtype -k Return </dev/null
+    run_query hyprctl -j monitors
     ;;
 
   screenshot)
-    # One line of five numbers. `read` stops at the newline and takes no
-    # more input than that line.
-    if ! IFS= read -r -t 10 line; then
-      refuse "no screenshot rectangle"
-    fi
-    pattern='^(1|0\.[0-9]{1,20}) (-?[0-9]{1,6}) (-?[0-9]{1,6}) ([0-9]{1,6}) ([0-9]{1,6})$'
+    # One line of five numbers: a scale in (0, 1] and a rectangle of at
+    # most 16384 pixels a side, whose image is at most 1280 pixels a side
+    # after scaling (as Companion takes it).
+    read_line line 64 "screenshot rectangle"
+    pattern='^(1|0\.[0-9]{0,19}[1-9]) (-?[0-9]{1,5}) (-?[0-9]{1,5}) ([1-9][0-9]{0,4}) ([1-9][0-9]{0,4})$'
     if [[ ! $line =~ $pattern ]]; then
       refuse "invalid screenshot rectangle"
     fi
@@ -191,14 +303,33 @@ case "$request" in
     y=${BASH_REMATCH[3]}
     width=${BASH_REMATCH[4]}
     height=${BASH_REMATCH[5]}
-    run_program grim -t png -s "$scale" -g "$x,$y ${width}x$height" - </dev/null
+    if ((width > 16384 || height > 16384)); then
+      refuse "invalid screenshot rectangle"
+    fi
+    longest=$((width > height ? width : height))
+    if ! awk -v scale="$scale" -v longest="$longest" 'BEGIN { exit !(scale * longest <= 1280.5) }'; then
+      refuse "invalid screenshot rectangle"
+    fi
+    run_query grim -t png -s "$scale" -g "$x,$y ${width}x$height" -
+    ;;
+
+  key-return)
+    read_line window 18 "window"
+    if [[ ! $window =~ $window_pattern ]]; then
+      refuse "invalid window"
+    fi
+    check_window_in_front "$window"
+    run_keyboard "$return_seconds" wtype -k Return
     ;;
 
   type)
-    # The byte count on its own line, then exactly that many bytes.
-    if ! IFS= read -r -t 10 header; then
-      refuse "no text length"
+    read_line window 18 "window"
+    if [[ ! $window =~ $window_pattern ]]; then
+      refuse "invalid window"
     fi
+
+    # The byte count on its own line, then exactly that many bytes.
+    read_line header 6 "text length"
     if [[ ! $header =~ ^(0|[1-9][0-9]{0,5})$ ]] || ((header > maximum_text_bytes)); then
       refuse "invalid text length"
     fi
@@ -214,35 +345,13 @@ case "$request" in
     if [[ $text == *[[:cntrl:]]* ]]; then
       refuse "the text holds a control character"
     fi
-
-    # Type in the background; meanwhile watch the input. The server keeps
-    # it open until this request answers, so its end before typing is
-    # finished means the server gave up or the link dropped: stop typing
-    # then. Background commands read /dev/null unless told otherwise, hence
-    # the explicit descriptor, which only the watcher gets.
-    wtype -d 1 -- "$text" </dev/null &
-    typing=$!
-    exec 3<&0
-    head -c 1 <&3 >/dev/null &
-    watcher=$!
-    exec 3<&-
-
-    wait -n -p finished "$typing" "$watcher"
-    status=$?
-    if [[ ${finished-} == "$typing" ]]; then
-      kill "$watcher" 2>/dev/null
-      wait "$watcher" 2>/dev/null
-      if ((status == 255)); then
-        status=1
-      fi
-      exit "$status"
+    if ! printf '%s' "$text" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1; then
+      refuse "the text is not valid UTF-8"
     fi
 
-    # The input ended (or a byte came) first: stop typing.
-    kill -TERM "$typing" 2>/dev/null
-    wait "$typing" 2>/dev/null
-    printf 'companion-link: typing stopped: the server went away\n' >&2
-    exit "$stopped_status"
+    # Typing takes about 5 ms a character; allow four times that.
+    check_window_in_front "$window"
+    run_keyboard "$((query_seconds + header / 50))" wtype -d 1 -- "$text"
     ;;
 esac
 

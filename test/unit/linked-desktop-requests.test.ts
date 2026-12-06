@@ -13,6 +13,7 @@ import { UserSensorRouter } from '../../src/core/router.ts';
 import { linkRequestFor, maximumTypedBytes } from '../../src/linked-desktop/requests.ts';
 import {
   checkHostAlias,
+  checkResolvedConfiguration,
   masterArguments,
   requestArguments,
 } from '../../src/linked-desktop/ssh-arguments.ts';
@@ -43,17 +44,20 @@ test('exactly the calls of capture.ts and type-text.ts become requests', () => {
   assert.equal(shot.word, 'screenshot');
   assert.equal(shot.input.toString(), '0.6666666666666666 -1920 0 1920 1080\n');
 
-  const typed = linkRequestFor('wtype', ['-d', '1', '--', 'héllo $(id)']);
+  const typed = linkRequestFor('wtype', ['-d', '1', '--', 'héllo $(id)'], '0xabc');
   assert.equal(typed.word, 'type');
   assert.equal(typed.keepInputOpen, true);
-  // The byte count on its own line, then exactly those bytes.
-  assert.equal(typed.input.toString(), `${Buffer.byteLength('héllo $(id)')}\nhéllo $(id)`);
+  // The window, the byte count on its own line, then exactly those bytes.
+  assert.equal(typed.input.toString(), `0xabc\n${Buffer.byteLength('héllo $(id)')}\nhéllo $(id)`);
 
-  assert.equal(linkRequestFor('wtype', ['-k', 'Return']).word, 'key-return');
+  const enter = linkRequestFor('wtype', ['-k', 'Return'], '0xabc');
+  assert.equal(enter.word, 'key-return');
+  assert.equal(enter.input.toString(), '0xabc\n');
+  assert.equal(enter.keepInputOpen, true);
 
   // Every request has its own time bound; typing grows with the text.
-  const short = linkRequestFor('wtype', ['-d', '1', '--', 'a']).timeLimitMs;
-  const long = linkRequestFor('wtype', ['-d', '1', '--', 'a'.repeat(1000)]).timeLimitMs;
+  const short = linkRequestFor('wtype', ['-d', '1', '--', 'a'], '0xabc').timeLimitMs;
+  const long = linkRequestFor('wtype', ['-d', '1', '--', 'a'.repeat(1000)], '0xabc').timeLimitMs;
   assert.ok(short >= 10_000 && long > short);
 });
 
@@ -72,6 +76,11 @@ test('every other program or argument shape is refused before the link', () => {
     ['grim', ['-t', 'png', '-s', '1', '-g', '0,0 10x10; id', '-']],
     ['grim', ['-t', 'png', '-s', '1', '-g', '$(id),0 10x10', '-']],
     ['grim', ['-t', 'jpeg', '-s', '1', '-g', '0,0 10x10', '-']],
+    ['grim', ['-t', 'png', '-s', '0', '-g', '0,0 10x10', '-']],
+    ['grim', ['-t', 'png', '-s', '0.0', '-g', '0,0 10x10', '-']],
+    ['grim', ['-t', 'png', '-s', '1', '-g', '0,0 0x10', '-']],
+    ['grim', ['-t', 'png', '-s', '1', '-g', '0,0 1281x10', '-']],
+    ['grim', ['-t', 'png', '-s', '0.01', '-g', '0,0 16385x10', '-']],
     ['wtype', ['hello']],
     ['wtype', ['--', 'hello']],
     ['wtype', ['-d', '5', '--', 'hello']],
@@ -86,7 +95,7 @@ test('every other program or argument shape is refused before the link', () => {
 
   for (const [file, args] of refused) {
     assert.throws(
-      () => linkRequestFor(file, args),
+      () => linkRequestFor(file, args, '0xabc'),
       /Not available through the linked desktop/,
       `${file} ${JSON.stringify(args)}`,
     );
@@ -94,22 +103,32 @@ test('every other program or argument shape is refused before the link', () => {
 
   // The refusal never repeats the arguments (they may hold dictated text).
   assert.throws(
-    () => linkRequestFor('wtype', ['secret words']),
+    () => linkRequestFor('wtype', ['secret words'], '0xabc'),
     (error: Error) => !error.message.includes('secret'),
   );
+
+  // Keyboard requests need a valid window to go into.
+  for (const window of [undefined, '', 'abc', '0x', '0x1;id', '0x' + '1'.repeat(17)]) {
+    assert.throws(
+      () => linkRequestFor('wtype', ['-d', '1', '--', 'hello'], window),
+      /no window to type into/,
+    );
+    assert.throws(() => linkRequestFor('wtype', ['-k', 'Return'], window), /no window/);
+  }
 });
 
 test('typed text with a control character or too many bytes is refused', () => {
+  const type = (text: string) => linkRequestFor('wtype', ['-d', '1', '--', text], '0xabc');
   for (const text of ['a\nb', 'a\rb', 'a\tb', 'a\u0000b', 'a\u001bb', 'a\u007fb']) {
-    assert.throws(() => linkRequestFor('wtype', ['-d', '1', '--', text]), /control character/);
+    assert.throws(() => type(text), /control character/);
   }
 
   const limit = 'x'.repeat(maximumTypedBytes);
-  assert.equal(linkRequestFor('wtype', ['-d', '1', '--', limit]).word, 'type');
-  assert.throws(() => linkRequestFor('wtype', ['-d', '1', '--', limit + 'x']), /longer than/);
+  assert.equal(type(limit).word, 'type');
+  assert.throws(() => type(limit + 'x'), /longer than/);
   // Counted in bytes, not characters.
   const wide = 'é'.repeat(maximumTypedBytes / 2 + 1);
-  assert.throws(() => linkRequestFor('wtype', ['-d', '1', '--', wide]), /longer than/);
+  assert.throws(() => type(wide), /longer than/);
 });
 
 test('the ssh command lines end with -- HOST WORD and keep the device honest', () => {
@@ -136,6 +155,29 @@ test('the ssh command lines end with -- HOST WORD and keep the device honest', (
   }
   assert.ok(master.includes('-M'));
   assert.match(request.join(' '), /-o ControlMaster=no/);
+  // A request never opens a connection of its own.
+  assert.match(request.join(' '), /-o ProxyCommand=false/);
+
+  // Where the Host entry leads (ssh -G): only loopback, no proxy.
+  const resolved = (lines: string[]) => lines.join('\n') + '\n';
+  for (const name of ['127.0.0.1', '::1', 'localhost']) {
+    checkResolvedConfiguration('d', resolved([`hostname ${name}`, 'port 22022']));
+  }
+  checkResolvedConfiguration('d', resolved(['hostname 127.0.0.1', 'proxycommand none']));
+  for (const lines of [
+    ['hostname companion-device', 'port 22'],
+    ['hostname laptop.example.ts.net'],
+    ['hostname 127.0.0.2'],
+    ['port 22022'],
+  ]) {
+    assert.throws(() => checkResolvedConfiguration('d', resolved(lines)), /must lead to/);
+  }
+  for (const proxy of ['proxycommand nc %h %p', 'proxyjump jump.example']) {
+    assert.throws(
+      () => checkResolvedConfiguration('d', resolved(['hostname 127.0.0.1', proxy])),
+      /must not use a proxy/,
+    );
+  }
 });
 
 test('a prefix is shared only by one processor that needs a screenshot and one that does not', () => {
@@ -152,6 +194,15 @@ test('a prefix is shared only by one processor that needs a screenshot and one t
   const twoScreenless = new UserSensorRouter({ detector: new NoIntentModel() }, log);
   new TypingWithoutDesktop(log).subscribe(twoScreenless);
   assert.throws(() => new TypingWithoutLink(log).subscribe(twoScreenless), /Duplicate prefix/);
+
+  // A screenless processor that does not say it stands in for frames
+  // without a screenshot cannot share, exactly as on the base.
+  const notOptedIn = new UserSensorRouter({ detector: new NoIntentModel() }, log);
+  new SendTextToApplication(log).subscribe(notOptedIn);
+  assert.throws(() => new TypingWithoutDesktop(log).subscribe(notOptedIn), /Duplicate prefix/);
+  const reversed = new UserSensorRouter({ detector: new NoIntentModel() }, log);
+  new TypingWithoutDesktop(log).subscribe(reversed);
+  assert.throws(() => new SendTextToApplication(log).subscribe(reversed), /Duplicate prefix/);
 
   // A third owner never fits.
   const three = new UserSensorRouter({ detector: new NoIntentModel() }, log);

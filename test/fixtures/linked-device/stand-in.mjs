@@ -130,9 +130,10 @@ if (program === 'systemctl') {
   ];
   process.stdout.write(lines.map((line) => line + '\n').join(''));
 } else if (program === 'hyprctl' && args[1] === 'activewindow') {
-  process.stdout.write(JSON.stringify(settings.window ?? defaultWindow));
+  // Pretty-printed with four spaces and the address first, as hyprctl does.
+  process.stdout.write(JSON.stringify(settings.window ?? defaultWindow, null, 4));
 } else if (program === 'hyprctl' && args[1] === 'monitors') {
-  process.stdout.write(JSON.stringify(settings.monitors ?? defaultMonitors));
+  process.stdout.write(JSON.stringify(settings.monitors ?? defaultMonitors, null, 4));
 } else if (program === 'grim') {
   const scale = Number(args[args.indexOf('-s') + 1]);
   const geometry = /(\d+)x(\d+)$/.exec(args[args.indexOf('-g') + 1]);

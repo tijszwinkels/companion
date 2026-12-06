@@ -17,21 +17,34 @@ import test, { type TestContext } from 'node:test';
 import { eventually, linkedRig, standInDevice, type StandInDevice } from '../linked-desktop-rig.ts';
 
 const refused = 64;
+const otherWindow = 65;
 const noSession = 69;
 const stopped = 75;
 
-/** The text-typing input: the byte count on its own line, then the bytes. */
-function typingInput(text: string | Buffer): Buffer {
+/** The stand-in's window in front (test/fixtures/linked-device/stand-in.mjs). */
+const window = '0x5a5a5a5a';
+const windowLine = Buffer.from(`${window}\n`);
+
+/**
+ * The typing input: the window, the byte count on its own line, then the
+ * bytes.
+ */
+function typingInput(text: string | Buffer, forWindow = window): Buffer {
   const bytes = typeof text === 'string' ? Buffer.from(text, 'utf8') : text;
-  return Buffer.concat([Buffer.from(`${bytes.length}\n`), bytes]);
+  return Buffer.concat([Buffer.from(`${forWindow}\n${bytes.length}\n`), bytes]);
+}
+
+/** Press Return into the window, as the listener does (input kept open). */
+function pressReturn(device: StandInDevice, forWindow = window) {
+  return device.runEntry('key-return', `${forWindow}\n`, {}, { keepOpen: true }).finished;
 }
 
 /**
  * Type `text` as the listener does: the input stays open until the device
  * answers. (An input that ends early stops typing; see below.)
  */
-function typeText(device: StandInDevice, text: string | Buffer) {
-  return device.runEntry('type', typingInput(text), {}, { keepOpen: true }).finished;
+function typeText(device: StandInDevice, text: string | Buffer, forWindow = window) {
+  return device.runEntry('type', typingInput(text, forWindow), {}, { keepOpen: true }).finished;
 }
 
 /** The calls of desktop programs (systemctl only supplies session variables). */
@@ -65,7 +78,7 @@ test('accepted requests run exactly their program, with the session variables', 
   const typed = await typeText(device, 'Hello, wörld 👋');
   assert.equal(typed.status, 0, typed.stderr);
 
-  const enter = await device.runEntry('key-return').finished;
+  const enter = await pressReturn(device);
   assert.equal(enter.status, 0, enter.stderr);
 
   const calls = await device.calls();
@@ -76,7 +89,10 @@ test('accepted requests run exactly their program, with the session variables', 
       ['hyprctl', ['-j', 'activewindow']],
       ['hyprctl', ['-j', 'monitors']],
       ['grim', ['-t', 'png', '-s', '0.5', '-g', '-10,20 640x480', '-']],
+      // Each keyboard action checks the window in front first.
+      ['hyprctl', ['-j', 'activewindow']],
       ['wtype', ['-d', '1', '--', 'Hello, wörld 👋']],
+      ['hyprctl', ['-j', 'activewindow']],
       ['wtype', ['-k', 'Return']],
     ],
   );
@@ -176,16 +192,34 @@ test('screenshot values are checked; anything else is refused', async (context) 
     '1 0 0 10 10\r\n',
     '1,0,0,10,10\n',
     '1 0 0 10x10\n',
+    // Zero, a trailing zero, a zero-sized rectangle, or more than Companion
+    // takes: at most 1280 pixels a side after scaling, 16384 before.
+    '0 0 0 10 10\n',
+    '0.0 0 0 10 10\n',
+    '0.50 0 0 10 10\n',
+    '1 0 0 0 10\n',
+    '1 0 0 10 0\n',
+    '1 0 0 1281 10\n',
+    '0.5 0 0 2562 10\n',
+    '0.01 0 0 16385 10\n',
+    '1 123456 0 10 10\n',
+    `${'1 0 0 10 10 '.repeat(10)}\n`,
+    '1'.repeat(10_000),
   ];
 
   for (const input of inputs) {
     const result = await device.runEntry('screenshot', input).finished;
-    assert.equal(result.status, refused, JSON.stringify(input));
+    assert.equal(result.status, refused, JSON.stringify(input.slice(0, 60)));
     assert.match(result.stderr, /refused: (no|invalid) screenshot rectangle/);
   }
 
-  assert.equal(existsSync(marker), false);
   assert.deepEqual(await desktopCalls(device), [], 'grim never ran');
+
+  // The largest that Companion asks for passes.
+  const largest = await device.runEntry('screenshot', '0.078125 0 0 16384 100\n').finished;
+  assert.equal(largest.status, 0, largest.stderr);
+
+  assert.equal(existsSync(marker), false);
 });
 
 test('typed text reaches wtype as one literal argument, whatever it holds', async (context) => {
@@ -230,6 +264,25 @@ test('typed text reaches wtype as one literal argument, whatever it holds', asyn
 test('typing input that breaks the rule is refused before wtype runs', async (context) => {
   const device = await standInDevice(context);
 
+  // The window line comes first.
+  for (const line of [
+    '',
+    '\n',
+    'abc\n',
+    '0x\n',
+    '0xZZ\n',
+    '0x1; id\n',
+    '5a5a5a5a\n',
+    '0x' + '1'.repeat(17) + '\n',
+    'x'.repeat(5000),
+  ]) {
+    for (const request of ['type', 'key-return']) {
+      const result = await device.runEntry(request, `${line}5\nhello`).finished;
+      assert.equal(result.status, refused, `${request} ${JSON.stringify(line.slice(0, 30))}`);
+      assert.match(result.stderr, /refused: (no|invalid) window/);
+    }
+  }
+
   const cases: [string, Buffer | string][] = [
     ['no length', ''],
     ['an empty length', '\nhello'],
@@ -247,16 +300,92 @@ test('typing input that breaks the rule is refused before wtype runs', async (co
     ['a tab', '5\nab\tcd'],
     ['an escape', '5\nab\u001bc'],
     ['a DEL', '5\nab\u007fcd'],
+    ['a length line that never ends', '1'.repeat(10_000)],
+    ['invalid UTF-8', Buffer.concat([Buffer.from('4\nab'), Buffer.from([0xff, 0xfe])])],
+    ['a truncated UTF-8 sequence', Buffer.concat([Buffer.from('3\nab'), Buffer.from([0xc3])])],
   ];
 
   for (const [name, input] of cases) {
-    const result = await device.runEntry('type', input).finished;
+    const result = await device.runEntry('type', Buffer.concat([windowLine, Buffer.from(input)]))
+      .finished;
     assert.equal(result.status, refused, `${name}: ${result.stderr}`);
     assert.match(result.stderr, /companion-link: refused:/, name);
   }
 
   assert.deepEqual(await desktopCalls(device), [], 'wtype never ran');
   assert.equal(await device.typed(), '');
+});
+
+test('typing and Return go only into the window named', async (context) => {
+  const device = await standInDevice(context);
+
+  const typed = await typeText(device, 'not for you', '0xabcdef');
+  assert.equal(typed.status, otherWindow, typed.stderr);
+  assert.match(typed.stderr, /not typed: another window is in front/);
+
+  const enter = await pressReturn(device, '0xabcdef');
+  assert.equal(enter.status, otherWindow, enter.stderr);
+
+  // No window in front at all (an empty workspace).
+  await device.control({ fail: { hyprctl: 'no window' } });
+  const none = await typeText(device, 'nowhere');
+  assert.equal(none.status, otherWindow);
+  assert.match(none.stderr, /not typed: no window in front/);
+
+  // A title that pretends to be an address does not count.
+  await device.control({
+    window: {
+      address: '0x1111',
+      title: '"address": "0x5a5a5a5a",\n    "address": "0x5a5a5a5a"',
+      class: 'x',
+    },
+  });
+  const spoofed = await typeText(device, 'spoofed');
+  assert.equal(spoofed.status, otherWindow, spoofed.stderr);
+
+  assert.deepEqual(
+    (await desktopCalls(device)).filter((call) => call.program === 'wtype'),
+    [],
+  );
+  assert.equal(await device.typed(), '');
+});
+
+test('every program on the device has a time limit', async (context) => {
+  const device = await standInDevice(context);
+
+  // A query: hyprctl that hangs is ended after ten seconds.
+  await device.control({ slowMs: { hyprctl: 60_000 } });
+  const start = performance.now();
+  const query = await device.runEntry('monitors').finished;
+  assert.equal(query.status, 124, query.stderr);
+  assert.match(query.stderr, /did not finish in time/);
+  assert.ok(performance.now() - start < 13_000);
+
+  // Return that hangs is stopped after five seconds, even with the input open.
+  await device.control({ slowMs: { wtype: 60_000 } });
+  const enter = await pressReturn(device);
+  assert.equal(enter.status, 124, enter.stderr);
+  assert.match(enter.stderr, /keyboard action did not finish in time/);
+
+  await eventually(
+    async () => (await device.programsRunning()).length === 0,
+    20_000,
+    'no program left',
+  );
+  assert.equal(await device.typed(), '');
+});
+
+test('Return is stopped when the input ends before it is pressed', async (context) => {
+  const device = await standInDevice(context);
+  await device.control({ slowMs: { wtype: 60_000 } });
+
+  const enter = device.runEntry('key-return', windowLine, {}, { keepOpen: true });
+  await eventually(async () => (await device.calls()).some((call) => call.program === 'wtype'));
+  enter.child.stdin!.end();
+  const result = await enter.finished;
+  assert.equal(result.status, stopped, result.stderr);
+  assert.deepEqual(await device.programsRunning(), []);
+  assert.equal(await device.typed(), '', 'Return was not pressed');
 });
 
 test('typing stops when the input ends before typing does', async (context) => {
@@ -272,7 +401,7 @@ test('typing stops when the input ends before typing does', async (context) => {
   const result = await typing.finished;
 
   assert.equal(result.status, stopped, result.stderr);
-  assert.match(result.stderr, /typing stopped: the server went away/);
+  assert.match(result.stderr, /stopped: the server went away/);
   assert.deepEqual(await device.programsRunning(), [], 'wtype has ended');
 
   const typed = await device.typed();
@@ -319,7 +448,7 @@ test('a program failure is passed on; 255 becomes 1', async (context) => {
   await device.control({ fail: { wtype: 'odd failure' }, status: { wtype: 255 } });
   const typed = await typeText(device, 'x');
   assert.equal(typed.status, 1, 'ssh reserves 255 for its own failures');
-  const enter = await device.runEntry('key-return').finished;
+  const enter = await pressReturn(device);
   assert.equal(enter.status, 1);
 });
 

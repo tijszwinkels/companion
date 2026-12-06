@@ -1239,6 +1239,7 @@ plus 10 ms per character). Nothing waits for the device at start.
 | is up                                       | Taken on the device                                            | Typed on the device, Sent                                                                                                                                                                                                              |
 | never came up, or dropped before speech end | None, at once (no request is made)                             | "Not typed: the linked device is not connected", Skipped                                                                                                                                                                               |
 | drops between screenshot and typing         | Taken                                                          | Nothing typed; the focus check fails: Activity shows Error, the log says the linked device is not connected                                                                                                                            |
+| the user switches windows before typing     | Taken                                                          | Nothing typed. Caught by the listener's focus check: Skipped, as on a desktop; caught by the device's own check right before typing: Interrupted (the log says another window was in front)                                            |
 | drops during the screenshot                 | None, as soon as the request fails (no wait for the device)    | Refused as above, because the frame has no screenshot                                                                                                                                                                                  |
 | drops during typing                         | Taken                                                          | Interrupted: Activity shows Interrupted ("some text may have been inserted"). The start of the text may be typed; the device stops typing when its side of the request ends, so nothing more is typed after that. Enter is not pressed |
 | goes silent (no answer)                     | None after the five-second capture bound ("no answer in time") | Nothing typed if the focus check times out (Error); interrupted if typing started. The shared connection notices the silence within about 15 seconds and reports not connected                                                         |
@@ -1261,21 +1262,31 @@ window titles are untrusted. So:
    (`src/linked-desktop/requests.ts`, `ssh-arguments.ts`). The host is a
    checked `Host` name from `~/.ssh/config`.
 2. Every value goes on standard input: the screenshot's scale and rectangle
-   as one line of numbers; the text to type as its byte count on one line,
-   then exactly those bytes (at most 64 KiB, no control characters).
+   as one line of numbers (bounded: at most 1280 pixels a side after
+   scaling); for typing and Return first the address of the window they
+   are for, then the text as its byte count on one line and exactly those
+   bytes (at most 64 KiB, valid UTF-8, no control characters).
 3. The listener refuses any other program or argument shape before
    anything is sent; the device's entry script
    (`integrations/linked-desktop/companion-link-entry`) checks the word and
    every value again against fixed patterns and passes each to the program
    as one argument. Nothing is evaluated or word-split.
-4. Answers (the window's title and application) come back as JSON, are
+4. Right before typing or pressing Return, the entry script checks that
+   the window named is still in front; if not, nothing is typed. Each
+   program on the device has its own time limit, and a keyboard action is
+   stopped when its request's input ends early.
+5. Answers (the window's title and application) come back as JSON, are
    parsed on the server, and are never sent back to the device. Text typed
    from them has its control characters replaced, as on a desktop.
 
 The listener's options always include `BatchMode=yes`,
 `StrictHostKeyChecking=yes` (the device's host key must already be known,
 so nothing that took over the forwarded port can pose as the device),
-`ClearAllForwardings=yes`, `ForwardAgent=no` and `PermitLocalCommand=no`.
+`ClearAllForwardings=yes`, `ForwardAgent=no` and `PermitLocalCommand=no`;
+a request through the shared connection also gets `ProxyCommand=false`, so
+it fails instead of opening a connection of its own when the shared one is
+gone. At start the listener asks `ssh -G HOST` where the entry leads and
+refuses anything but this machine's loopback without a proxy.
 
 `--linked-desktop` requires `--headless`; the `Host` name must consist of
 letters, digits, `.`, `-` and `_`. The shared connection's socket is in a

@@ -95,7 +95,12 @@ export function masterArguments(host: string, controlPath: string): string[] {
 
 /**
  * One request through the shared connection. `ControlMaster=no`: never
- * become a shared connection itself.
+ * become a shared connection itself. When the shared connection's socket
+ * is gone, ssh would quietly open a connection of its own instead; the
+ * `ProxyCommand` that fails makes such a connection fail at once, so a
+ * request only ever travels over the shared connection (ssh uses the
+ * proxy command only for a connection of its own, never through a shared
+ * one).
  */
 export function requestArguments(
   host: string,
@@ -106,8 +111,47 @@ export function requestArguments(
     ...commonOptions(controlPath),
     '-o',
     'ControlMaster=no',
+    '-o',
+    'ProxyCommand=false',
     '--',
     checkHostAlias(host),
     word,
   ];
+}
+
+/** `ssh -G HOST`: print the configuration ssh would use, without connecting. */
+export function resolveArguments(host: string): string[] {
+  return ['-G', '--', checkHostAlias(host)];
+}
+
+/** The host names that mean this machine's loopback. */
+const loopbackNames = new Set(['127.0.0.1', '::1', 'localhost']);
+
+/**
+ * Check what `ssh -G HOST` printed: the entry must lead to this machine's
+ * loopback (where the device's forwarded port is) and use no proxy.
+ */
+export function checkResolvedConfiguration(host: string, output: string): void {
+  const settings = new Map<string, string>();
+  for (const line of output.split('\n')) {
+    const space = line.indexOf(' ');
+    if (space > 0) {
+      settings.set(line.slice(0, space).toLowerCase(), line.slice(space + 1).trim());
+    }
+  }
+
+  const hostName = settings.get('hostname') ?? '';
+  if (!loopbackNames.has(hostName)) {
+    throw Error(
+      `--linked-desktop ${host}: the Host entry leads to "${hostName}"; it must lead to ` +
+        "the device's forwarded port on this machine (HostName 127.0.0.1)",
+    );
+  }
+
+  for (const proxy of ['proxycommand', 'proxyjump']) {
+    const value = settings.get(proxy);
+    if (value !== undefined && value !== 'none') {
+      throw Error(`--linked-desktop ${host}: the Host entry must not use a proxy (${proxy})`);
+    }
+  }
 }

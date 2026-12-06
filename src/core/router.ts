@@ -4,6 +4,7 @@ import {
   hasScreenshot,
   isScreenlessProcessor,
   type RegisteredSensorProcessor,
+  type ScreenlessProcessor,
   type Intent,
   type IntentContext,
   type Log,
@@ -354,10 +355,11 @@ export class UserSensorRouter extends EventEmitter implements InspectableModule 
 
   /**
    * Two processors may share a prefix only when exactly one of them needs a
-   * screenshot: on a linked desktop "insert …" types when the frame has the
-   * device's screenshot, and is refused with the reason when it has none
-   * (src/processors/linked/). Every other repeated prefix is a mistake.
-   * Without a linked desktop no prefix is ever shared.
+   * screenshot and the other, screenless one says it stands in for frames
+   * without one (`sharesPrefixesWithoutScreenshot`): on a linked desktop
+   * "insert …" types when the frame has the device's screenshot, and is
+   * refused with the reason when it has none (src/processors/linked/).
+   * Every other repeated prefix is a mistake, as before.
    */
   private canSharePrefix(
     owners: readonly UserSensorProcessor[],
@@ -366,7 +368,13 @@ export class UserSensorRouter extends EventEmitter implements InspectableModule 
     if (owners.length !== 1) {
       return false;
     }
-    return isScreenlessProcessor(owners[0]) !== isScreenlessProcessor(processor);
+
+    const pair = [owners[0], processor];
+    const screenless = pair.filter((member) => isScreenlessProcessor(member));
+    if (screenless.length !== 1) {
+      return false;
+    }
+    return (screenless[0] as ScreenlessProcessor).sharesPrefixesWithoutScreenshot === true;
   }
 
   /**

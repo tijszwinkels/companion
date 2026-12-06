@@ -2,8 +2,10 @@
 // and the connection as designed, on loopback with real OpenSSH:
 //
 //   device: its ExecStart command line ── ssh -R ──▶ a second private sshd
-//   ("the server"), whose authorized_keys holds the guide's line for the
-//   device's key (restrict, port-forwarding, permitlisten, command=false)
+//   ("the server"), configured as the guide's step 4: the device key's
+//   authorized_keys line (restrict, port-forwarding, permitlisten) and the
+//   `Match User` block for the tunnel account (here: this test's user, as
+//   the test's sshd runs unprivileged)
 //   listener: DesktopLink ── through the forwarded port ──▶ the device's sshd
 //   and its entry script (test/linked-desktop-rig.ts)
 //
@@ -59,11 +61,12 @@ async function serverSshd(context: TestContext, rig: LinkedRig, forwardPort: num
   const authorizedKeys = join(directory, 'authorized_keys');
   await writeFile(
     authorizedKeys,
-    `restrict,port-forwarding,permitlisten="127.0.0.1:${forwardPort}",command="/usr/bin/false" ${devicePublic}\n`,
+    `restrict,port-forwarding,permitlisten="127.0.0.1:${forwardPort}" ${devicePublic}\n`,
     { mode: 0o600 },
   );
 
   const port = await freePort();
+  const user = (await run('id', ['-un'])).stdout.trim();
   const config = join(directory, 'sshd_config');
   await writeFile(
     config,
@@ -78,6 +81,19 @@ async function serverSshd(context: TestContext, rig: LinkedRig, forwardPort: num
       'PasswordAuthentication no',
       'KbdInteractiveAuthentication no',
       'LogLevel ERROR',
+      // The guide's Match block, for this test's user.
+      `Match User ${user}`,
+      '    AllowTcpForwarding remote',
+      `    PermitListen 127.0.0.1:${forwardPort}`,
+      '    PermitOpen none',
+      '    AllowStreamLocalForwarding no',
+      '    GatewayPorts no',
+      '    X11Forwarding no',
+      '    AllowAgentForwarding no',
+      '    PermitTTY no',
+      '    ForceCommand /usr/bin/false',
+      '    ClientAliveInterval 15',
+      '    ClientAliveCountMax 3',
       '',
     ].join('\n'),
   );
@@ -94,7 +110,6 @@ async function serverSshd(context: TestContext, rig: LinkedRig, forwardPort: num
   const knownHosts = join(directory, 'device_known_hosts');
   await writeFile(knownHosts, `companion-server ${hostPublic[0]} ${hostPublic[1]}\n`);
   const deviceConfig = join(directory, 'device_ssh_config');
-  const user = (await run('id', ['-un'])).stdout.trim();
   await writeFile(
     deviceConfig,
     [
@@ -110,7 +125,7 @@ async function serverSshd(context: TestContext, rig: LinkedRig, forwardPort: num
       '',
     ].join('\n'),
   );
-  return { deviceConfig };
+  return { deviceConfig, directory };
 }
 
 /** The service's command, with the test's ports, run as the device would. */
@@ -147,6 +162,9 @@ test('the service file is valid systemd', async () => {
     'BatchMode=yes',
     'StrictHostKeyChecking=yes',
     'ExitOnForwardFailure=yes',
+    'ConnectTimeout=10',
+    'ControlMaster=no',
+    'ControlPath=none',
     'ServerAliveInterval=5',
     'ServerAliveCountMax=3',
   ]) {
@@ -214,4 +232,88 @@ test('the connection as designed: the service holds the forward; stopping it cut
   const otherPort = await freePort();
   const refused = await startService(context, deviceConfig, otherPort, rig.sshdPort);
   assert.notEqual(await refused.ended, 0);
+});
+
+test("the device's key opens nothing on the server but the forward", async (context) => {
+  const rig = await linkedRig(context, { startCut: true });
+  const forwardPort = await freePort();
+  const { deviceConfig, directory } = await serverSshd(context, rig, forwardPort);
+
+  // Something on the server the device must not reach: a TCP port and a
+  // Unix socket (like the listener's control socket).
+  const { createConnection, createServer } = await import('node:net');
+  const secret = createServer((socket) => socket.end('secret\n'));
+  await new Promise<void>((resolve) => secret.listen(0, '127.0.0.1', () => resolve()));
+  const secretSocket = createServer((socket) => socket.end('secret\n'));
+  const socketPath = join(directory, 'control.sock');
+  await new Promise<void>((resolve) => secretSocket.listen(socketPath, () => resolve()));
+  context.after(async () => {
+    secret.close();
+    secretSocket.close();
+  });
+  const secretPort = (secret.address() as { port: number }).port;
+
+  // An ssh with the device's key and its own forwards, ended after the test.
+  const deviceSsh = (args: string[]) => {
+    const child = spawn(
+      '/usr/bin/ssh',
+      [
+        '-F',
+        deviceConfig,
+        '-N',
+        '-o',
+        'BatchMode=yes',
+        '-o',
+        'ExitOnForwardFailure=yes',
+        ...args,
+        'companion-server',
+      ],
+      { stdio: 'ignore' },
+    );
+    const ended = new Promise<number | null>((resolve) =>
+      child.once('close', (status) => resolve(status)),
+    );
+    context.after(async () => {
+      child.kill('SIGTERM');
+      await ended;
+    });
+    return ended;
+  };
+
+  /** What comes back through a local forward: nothing, when it is refused. */
+  const throughForward = (connect: () => import('node:net').Socket) =>
+    new Promise<string>((resolve) => {
+      let text = '';
+      const socket = connect();
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk) => {
+        text += chunk;
+      });
+      socket.on('close', () => resolve(text));
+      socket.on('error', () => resolve(text));
+    });
+
+  // Local forwards into the server's TCP service and its Unix socket. ssh
+  // binds its own side first and learns of a refusal only when a
+  // connection uses the forward: connect through each, nothing comes back.
+  const localPort = await freePort();
+  const localSocket = join(rig.keys, 'local.sock');
+  void deviceSsh(['-L', `127.0.0.1:${localPort}:127.0.0.1:${secretPort}`]);
+  void deviceSsh(['-L', `${localSocket}:${socketPath}`]);
+  await accepting(localPort);
+  await eventually(async () => {
+    try {
+      const { stat } = await import('node:fs/promises');
+      return (await stat(localSocket)).isSocket();
+    } catch {
+      return false;
+    }
+  });
+  assert.equal(await throughForward(() => createConnection(localPort, '127.0.0.1')), '');
+  assert.equal(await throughForward(() => createConnection(localSocket)), '');
+
+  // A reverse forward on another port, or on all addresses: refused, and
+  // ssh exits at once (ExitOnForwardFailure).
+  assert.notEqual(await deviceSsh(['-R', `127.0.0.1:${await freePort()}:127.0.0.1:22`]), 0);
+  assert.notEqual(await deviceSsh(['-R', `0.0.0.0:${forwardPort}:127.0.0.1:22`]), 0);
 });

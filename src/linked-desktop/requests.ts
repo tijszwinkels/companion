@@ -17,8 +17,10 @@
  * 1. The SSH command is always exactly one word from `linkRequestWords`.
  *    It never contains anything that came from speech, a window or a model.
  * 2. Every value travels on standard input: the screenshot's scale and
- *    rectangle as one line of numbers, the text to type as its byte length
- *    on one line followed by exactly that many bytes.
+ *    rectangle as one line of numbers; for a keyboard request first the
+ *    address of the window it is for (the device checks the window in front
+ *    against it right before typing), then for typing the text's byte
+ *    length on one line followed by exactly that many bytes.
  * 3. Each value is checked here against a fixed pattern before it is sent,
  *    and again by the entry script before it becomes one argument of the
  *    program. Neither side ever evaluates it.
@@ -58,9 +60,10 @@ export interface LinkRequest {
   input: Buffer;
 
   /**
-   * Keep standard input open until the device answers. Only for `type`: the
-   * entry script stops typing when its input ends early, which is how the
-   * device learns that the listener gave up or the link dropped.
+   * Keep standard input open until the device answers. Only for the
+   * keyboard requests: the entry script stops typing (or Return) when its
+   * input ends early, which is how the device learns that the listener gave
+   * up or the link dropped.
    */
   keepInputOpen: boolean;
 
@@ -88,10 +91,16 @@ function typingTimeLimitMs(text: string): number {
 }
 
 /** A finite decimal scale in (0, 1], as `String(Math.min(1, …))` writes it. */
-const scalePattern = /^(?:1|0\.[0-9]{1,20})$/;
+const scalePattern = /^(?:1|0\.[0-9]{0,19}[1-9])$/;
 
-/** grim's geometry as capture.ts writes it: "X,Y WxH". */
-const geometryPattern = /^(-?[0-9]{1,6}),(-?[0-9]{1,6}) ([0-9]{1,6})x([0-9]{1,6})$/;
+/** grim's geometry as capture.ts writes it: "X,Y WxH", at most 16384 a side. */
+const geometryPattern = /^(-?[0-9]{1,5}),(-?[0-9]{1,5}) ([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$/;
+
+/** The longest side capture.ts asks for after scaling, with room for rounding. */
+const maximumScaledSide = 1280.5;
+
+/** Hyprland's window address, as hyprctl reports it. */
+const windowPattern = /^0x[0-9a-fA-F]{1,16}$/;
 
 /**
  * Text may hold any character except control characters. type-text.ts has
@@ -105,8 +114,16 @@ function refuse(file: string, args: readonly string[]): never {
   throw Error(`Not available through the linked desktop: ${file} with ${args.length} arguments`);
 }
 
-/** Turn one desktop-program call into a request for the device, or refuse it. */
-export function linkRequestFor(file: string, args: readonly string[]): LinkRequest {
+/**
+ * Turn one desktop-program call into a request for the device, or refuse it.
+ * `window` is the address of the window a keyboard action is for; without
+ * it, typing and Return are refused.
+ */
+export function linkRequestFor(
+  file: string,
+  args: readonly string[],
+  window?: string,
+): LinkRequest {
   const empty = Buffer.alloc(0);
 
   if (file === 'hyprctl') {
@@ -149,6 +166,10 @@ export function linkRequestFor(file: string, args: readonly string[]): LinkReque
     }
 
     const [, x, y, width, height] = geometry;
+    const longest = Math.max(Number(width), Number(height));
+    if (longest > 16_384 || Number(scale) * longest > maximumScaledSide) {
+      refuse(file, args);
+    }
     const line = `${scale} ${x} ${y} ${width} ${height}\n`;
     return {
       word: 'screenshot',
@@ -159,6 +180,11 @@ export function linkRequestFor(file: string, args: readonly string[]): LinkReque
   }
 
   if (file === 'wtype') {
+    if (window === undefined || !windowPattern.test(window)) {
+      throw Error('Not typed through the linked desktop: no window to type into');
+    }
+    const windowLine = Buffer.from(`${window}\n`, 'ascii');
+
     // Exactly: wtype -d 1 -- TEXT
     if (args.length === 4 && args[0] === '-d' && args[1] === keyDelayArgument && args[2] === '--') {
       const text = args[3];
@@ -173,11 +199,11 @@ export function linkRequestFor(file: string, args: readonly string[]): LinkReque
         );
       }
 
-      // The byte count on its own line, then exactly those bytes.
+      // The window, the byte count on its own line, then exactly those bytes.
       const header = Buffer.from(`${textBytes.length}\n`, 'ascii');
       return {
         word: 'type',
-        input: Buffer.concat([header, textBytes]),
+        input: Buffer.concat([windowLine, header, textBytes]),
         keepInputOpen: true,
         timeLimitMs: typingTimeLimitMs(text),
       };
@@ -187,8 +213,8 @@ export function linkRequestFor(file: string, args: readonly string[]): LinkReque
     if (args.length === 2 && args[0] === '-k' && args[1] === 'Return') {
       return {
         word: 'key-return',
-        input: empty,
-        keepInputOpen: false,
+        input: windowLine,
+        keepInputOpen: true,
         timeLimitMs: queryTimeLimitMs,
       };
     }

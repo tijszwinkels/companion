@@ -55,8 +55,8 @@ The link gives the server exactly these requests, and nothing else:
 | `activewindow` | `hyprctl -j activewindow`                             |
 | `monitors`     | `hyprctl -j monitors`                                 |
 | `screenshot`   | `grim -t png -s SCALE -g "X,Y WxH" -` (one rectangle) |
-| `type`         | `wtype -d 1 -- TEXT`                                  |
-| `key-return`   | `wtype -k Return`                                     |
+| `type`         | `wtype -d 1 -- TEXT`, only into the window named      |
+| `key-return`   | `wtype -k Return`, only into the window named         |
 | `hold`         | nothing; keeps the shared connection open             |
 
 That is still a lot. Whoever controls the listener's account on the server can, while
@@ -70,19 +70,25 @@ you do not need it.
 **The rule for text.** SSH joins a command's words into one string that a
 shell on the device parses. So the command the listener sends is always
 exactly one word from the table above. Every value travels on standard
-input instead: the screenshot rectangle as one line of numbers, the text to
-type as its length in bytes on one line followed by exactly those bytes.
+input instead: the screenshot rectangle as one line of numbers; for typing
+and Return first the address of the window they are for, then the text as
+its length in bytes on one line followed by exactly those bytes.
 The listener checks each value before sending, and the entry script checks
 it again against a fixed pattern before passing it to the program as one
 argument. Nothing is evaluated, split or used as a program name. Text with
 control characters (a newline, for example) is refused on both sides.
 Window titles come back as JSON and are never sent back to the device.
 
-**Typing that is cut off.** While the device types, the listener keeps the
-request's input open. If that input ends early (the listener gave up, or
-the link dropped), the entry script stops `wtype` at once. The start of the
-text may then already be typed. The listener reports the utterance as
-interrupted.
+**Only into the window it was meant for.** Right before typing or pressing
+Return, the entry script checks that the window the listener named is still
+in front; if you switched to another window meanwhile, nothing is typed.
+
+**Typing that is cut off.** While the device types (or presses Return), the
+listener keeps the request's input open. If that input ends early (the
+listener gave up, or the link dropped), the entry script stops `wtype` at
+once. The start of the text may then already be typed. The listener reports
+the utterance as interrupted. Every program also has its own time limit on
+the device.
 
 ## Requirements
 
@@ -90,7 +96,8 @@ On the device:
 
 - Hyprland, `grim` and `wtype`. Companion's [patched wtype](../wtype/README.md) avoids a
   known punctuation fault; see below for how to use it.
-- `bash` 5.1 or later, coreutils (`head`, `timeout`).
+- `bash` 5.1 or later, coreutils (`head`, `timeout`, `sleep`), `awk` and
+  `iconv`.
 - An OpenSSH server. It may listen on loopback only
   (`ListenAddress 127.0.0.1` and `ListenAddress ::1` in `/etc/ssh/sshd_config`).
 - A systemd user session started with the graphical session
@@ -142,7 +149,7 @@ In `~/.ssh/config` on the device:
 ```text
 Host companion-server
   HostName server.example
-  User you
+  User companion-tunnel
   IdentityFile ~/.ssh/companion-device
   IdentitiesOnly yes
 ```
@@ -150,19 +157,51 @@ Host companion-server
 Connect once by hand (`ssh companion-server true`) to check and accept the
 server's host key.
 
-**4. On the server: let the device's key hold the forward, and nothing else.**
-Add one line to `~/.ssh/authorized_keys` on the server, with the public key
-from step 3:
+**4. On the server: an account that can hold the forward, and nothing else.**
+The device's key gets its own account on the server, so that it cannot
+reach anything the server's own users can (with a key in your own account,
+`port-forwarding` would also let it open connections to the server's local
+services and sockets, the listener's control socket among them). As root:
 
-```text
-restrict,port-forwarding,permitlisten="127.0.0.1:22022",command="/usr/bin/false" ssh-ed25519 AAAA… companion-device
+```sh
+useradd --system --create-home --shell /usr/sbin/nologin companion-tunnel
+install -d -m 700 -o companion-tunnel -g companion-tunnel ~companion-tunnel/.ssh
 ```
 
-So that a link that died without a goodbye (sleep, a network change) frees
-its port quickly, the server's SSH server should check its clients, for
-example `ClientAliveInterval 15` and `ClientAliveCountMax 3` in
-`/etc/ssh/sshd_config`. Until the old connection is gone, the device's new
-one cannot bind the port and retries every 10 seconds.
+Add one line to `~companion-tunnel/.ssh/authorized_keys` (owned by
+`companion-tunnel`, mode 600) with the public key from step 3:
+
+```text
+restrict,port-forwarding,permitlisten="127.0.0.1:22022" ssh-ed25519 AAAA… companion-device
+```
+
+And at the end of `/etc/ssh/sshd_config`, then reload the SSH server
+(`systemctl reload sshd`, or `ssh` on Debian and Ubuntu):
+
+```text
+Match User companion-tunnel
+    AllowTcpForwarding remote
+    PermitListen 127.0.0.1:22022
+    PermitOpen none
+    AllowStreamLocalForwarding no
+    GatewayPorts no
+    X11Forwarding no
+    AllowAgentForwarding no
+    PermitTTY no
+    ForceCommand /usr/bin/false
+    ClientAliveInterval 15
+    ClientAliveCountMax 3
+```
+
+`AllowTcpForwarding remote` allows only the reverse forward, `PermitListen`
+only on that loopback port, `GatewayPorts no` keeps it on loopback even if
+the server's global setting says otherwise, and no session, terminal, agent
+or socket forwarding is possible. `ClientAlive` frees the port within about
+a minute when a link died without a goodbye (sleep, a network change);
+until then the device's new connection cannot bind it and retries every 10
+seconds. After step 5, check on the server that the port listens on
+loopback only: `ss -ltn 'sport = :22022'` shows `127.0.0.1:22022`, never
+`0.0.0.0` or `*`.
 
 **5. On the device: the service.** Replace `companion-server` and `22022`
 in `companion-link.service` if you chose other names, then:
@@ -218,8 +257,11 @@ stopped.
   again with `systemctl --user start companion-link.service`.
 - **From the next login on:** `systemctl --user disable companion-link.service`.
 - **For good:** remove the `companion-listener` line from the device's
-  `~/.ssh/authorized_keys`. The key then opens nothing, even with the
-  service running.
+  `~/.ssh/authorized_keys`, **then end the connection that is open now**:
+  `systemctl --user restart companion-link.service` (or stop it). SSH checks
+  the key only when a connection starts, so the listener's open connection
+  would keep working until it ends. After that the key opens nothing, even
+  with the service running.
 
 ## Removal
 
@@ -234,10 +276,11 @@ systemctl --user daemon-reload
 Remove the `companion-listener` line from `~/.ssh/authorized_keys`, the
 `companion-server` Host entry and, if you like, `~/.ssh/companion-device*`.
 
-On the server, remove the `companion-device` line from
-`~/.ssh/authorized_keys`, the `companion-device` Host entry and known_hosts
-line, `~/.ssh/companion-listener*`, and start the listener without
-`--linked-desktop`.
+On the server, remove the `Match User companion-tunnel` block from
+`/etc/ssh/sshd_config` and reload the SSH server, remove the account
+(`userdel --remove companion-tunnel`), the `companion-device` Host entry and
+known_hosts line and `~/.ssh/companion-listener*`, and start the listener
+without `--linked-desktop`.
 
 ## Troubleshooting
 
@@ -257,3 +300,6 @@ show-environment` (Hyprland sessions started by uwsm, as on Omarchy, put
 - The service restarts every 10 seconds with `remote port forwarding
 failed`: the server's port is still held by an earlier connection, or
   another program uses it (step 4).
+- The listener stops at start with `the Host entry leads to …`: the
+  `companion-device` entry must say `HostName 127.0.0.1` (the forwarded port
+  on the server itself) and use no `ProxyCommand` or `ProxyJump`.
