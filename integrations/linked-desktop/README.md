@@ -113,6 +113,65 @@ On the server: Companion started with `--headless` (see
 [running without a desktop](../../src/desktop/README.md#running-without-a-desktop)),
 an OpenSSH server, and the `ssh` client.
 
+## Supported configuration
+
+The link relies on a handful of SSH settings on both machines. Your
+machines keep their own SSH servers and clients; these settings are
+requirements, and `companion-link-check` (next section) verifies them. A
+set-up outside this list is not supported: the check says what to change.
+
+**The device's SSH server**, for connections that arrive on its loopback
+(through the forward); the `Match Address 127.0.0.1,::1` block of step 2:
+
+- only your account (`AllowUsers`), only public keys, no passwords;
+- keys only from `~/.ssh/companion-link_authorized_keys`: no
+  `AuthorizedKeysCommand`, no principals file, no certificate authority;
+- every connection runs the entry script (`ForceCommand`);
+- no forwarding, no terminal, no `~/.ssh/rc`, no client environment
+  variables (`AcceptEnv` names one that nobody sends).
+
+**The device's files**: the entry script belongs to you (or root) and only
+its owner can change it; the key file is readable by you alone, and each
+line carries `restrict`, `from="127.0.0.1,::1"` and `command=` with the entry
+script.
+
+**The device's ssh client**, the `companion-server` Host entry the service
+uses: no agent or X11 forwarding and no forwards of its own (the service
+sets its one reverse forward itself).
+
+**The server's SSH server**, for the tunnel account (the `Match User
+companion-tunnel` block of step 4): only the reverse forward
+(`AllowTcpForwarding remote`, `PermitListen 127.0.0.1:22022`, `PermitOpen
+none`, no Unix-socket forwarding, `GatewayPorts no`, `PermitTunnel no`), no
+X11 or agent forwarding, no terminal, `ForceCommand /usr/bin/false`, and
+`ClientAliveInterval` of at most a minute. Its key file holds the device's
+key with `restrict` and `permitlisten`.
+
+**The server's ssh client**, the `companion-device` Host entry the
+listener uses: `HostName 127.0.0.1` and the forwarded port, no
+`ProxyCommand`, `ProxyJump` or `KnownHostsCommand`, known-hosts files given
+as plain absolute paths (no spaces, no `%`) that hold the device's host key,
+and a key that opens without a passphrase.
+
+## Checking a set-up
+
+`companion-link-check` reads the effective settings (`sshd -T` for the
+connection in question, `ssh -G` for the Host entry, the key file and the
+entry script) and prints `ok` or `FAIL` with what is set and what to change,
+per requirement. It changes nothing, and ends with status 1 when a
+requirement is not met. Run it after installation, and again after any
+change to an SSH configuration:
+
+```sh
+sudo integrations/linked-desktop/companion-link-check device --user you   # on the device (administrator rights: sshd -T)
+integrations/linked-desktop/companion-link-check device-client            # on the device, as you
+sudo integrations/linked-desktop/companion-link-check server              # on the server (administrator rights: sshd -T)
+integrations/linked-desktop/companion-link-check listener                 # on the server, as the listener's user
+```
+
+`--port` names another forwarded port than 22022, `--host` another Host
+entry, `--user` another account (the tunnel account for `server`).
+
 ## Installation
 
 Replace the example names: `server.example` is the server, `you` is your user
@@ -301,7 +360,10 @@ Check the link from the server. It should print the window in front on the devic
 ssh companion-device activewindow
 ```
 
-**7. Start the listener.**
+**7. Check both machines** with `companion-link-check` (see "Checking a
+set-up" above): all four runs must end with `All requirements met.`
+
+**8. Start the listener.**
 
 ```sh
 npm start -- --headless --linked-desktop companion-device

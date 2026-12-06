@@ -1201,6 +1201,12 @@ the linked device are the same machine**: there is one link, and speech
 from any paired browser takes its screenshot from, and types on, the linked
 device. Binding a browser to its device is a later step.
 
+**Supported configuration.** The link relies on a short list of SSH settings
+on the device and the server (both SSH servers and both Host entries),
+listed in the guide's "Supported configuration";
+`integrations/linked-desktop/companion-link-check` verifies them at set-up
+and changes nothing. A set-up outside that list is not supported.
+
 **Rule.** Everything is as [without a desktop](#running-without-a-desktop),
 except the screenshot at the end of speech and typing into the application
 in front, which happen on the device through the link. The link is

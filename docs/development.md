@@ -364,6 +364,12 @@ everything else. Those two files are unchanged. Security-relevant lines
 are in `src/linked-desktop/requests.ts`, `ssh-arguments.ts` and
 `integrations/linked-desktop/companion-link-entry`.
 
+The SSH settings both machines must have are the guide's "Supported
+configuration"; `integrations/linked-desktop/companion-link-check` checks
+them at set-up (`test/unit/linked-desktop-check.test.ts`: one passing set-up
+and one failing case per requirement). A finding that needs a setting
+outside that configuration is caught by the check, not by more code.
+
 Tests run the entry script directly and through a private OpenSSH server
 started by the test (`test/linked-desktop-rig.ts`), with stand-in desktop
 programs and a relay that can cut, silence and restore the link. They need
