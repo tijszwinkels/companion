@@ -23,6 +23,8 @@
 //   exclusiveLayers  namespaces of mapped layers with exclusive keyboard
 //                interactivity (`hyprctl repl …`, as Hyprland's Lua answers)
 //   lua          false: `hyprctl repl` answers as without the Lua config
+//   lockedReply  the exact text `hyprctl -j locked` prints (overrides locked)
+//   layersReply  the exact text `hyprctl repl …` prints (overrides the above)
 //
 // Like the real wtype, the stand-in fails to read text beyond ASCII under a
 // locale that is not UTF-8 ("Failed to deencode input argv", status 1).
@@ -144,9 +146,15 @@ if (program === 'systemctl') {
   ];
   process.stdout.write(lines.map((line) => line + '\n').join(''));
 } else if (program === 'hyprctl' && args[0] === '-j' && args[1] === 'locked') {
-  process.stdout.write(`\n{\n    "locked": ${settings.locked === true}\n}\n`);
+  if (settings.lockedReply !== undefined) {
+    process.stdout.write(settings.lockedReply);
+  } else {
+    process.stdout.write(`\n{\n    "locked": ${settings.locked === true}\n}\n`);
+  }
 } else if (program === 'hyprctl' && args[0] === 'repl') {
-  if (settings.lua === false) {
+  if (settings.layersReply !== undefined) {
+    process.stdout.write(settings.layersReply);
+  } else if (settings.lua === false) {
     process.stdout.write('eval is only supported with the lua config manager\n');
   } else {
     const names = settings.exclusiveLayers ?? [];

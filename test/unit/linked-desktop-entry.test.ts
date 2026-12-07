@@ -31,7 +31,7 @@ const stopped = 75;
 
 /** The Lua code the entry script sends with `hyprctl repl` (fixed). */
 const exclusiveLayersLua =
-  'local names = {} for _, layer in ipairs(hl.get_layers()) do if layer.mapped and layer.interactivity == 1 then names[#names + 1] = layer.namespace end end return #names .. ":" .. table.concat(names, ",")';
+  'local names = {} for _, layer in ipairs(hl.get_layers()) do if type(layer.mapped) ~= "boolean" or type(layer.interactivity) ~= "number" then return "unknown" end if layer.mapped and layer.interactivity == 1 then names[#names + 1] = tostring(layer.namespace) end end return #names .. ":" .. table.concat(names, ",")';
 
 /** The UTF-8 locale this machine has, as the entry script picks it. */
 const utf8Locale = (() => {
@@ -115,16 +115,16 @@ test('accepted requests run exactly their program, with the session variables', 
       ['hyprctl', ['-j', 'activewindow']],
       ['hyprctl', ['-j', 'monitors']],
       ['grim', ['-t', 'png', '-s', '0.5', '-g', '-10,20 640x480', '-']],
-      // Each keyboard action first checks the window in front, then that
-      // the keyboard is not known to be elsewhere (a locked session, a
-      // layer surface with exclusive keyboard interactivity).
-      ['hyprctl', ['-j', 'activewindow']],
+      // Each keyboard action first checks that the keyboard is not known to
+      // be elsewhere (a locked session, a layer surface with exclusive
+      // keyboard interactivity), then, last before wtype, the window.
       ['hyprctl', ['-j', 'locked']],
       ['hyprctl', ['repl', exclusiveLayersLua]],
+      ['hyprctl', ['-j', 'activewindow']],
       ['wtype', ['-d', '1', '--', 'Hello, wörld 👋']],
-      ['hyprctl', ['-j', 'activewindow']],
       ['hyprctl', ['-j', 'locked']],
       ['hyprctl', ['repl', exclusiveLayersLua]],
+      ['hyprctl', ['-j', 'activewindow']],
       ['wtype', ['-k', 'Return']],
     ],
   );
@@ -363,7 +363,7 @@ test('typing and Return go only into the window named', async (context) => {
   assert.equal(enter.status, otherWindow, enter.stderr);
 
   // No window in front at all (an empty workspace).
-  await device.control({ fail: { hyprctl: 'no window' } });
+  await device.control({ window: {} });
   const none = await typeText(device, 'nowhere');
   assert.equal(none.status, otherWindow);
   assert.match(none.stderr, /not typed: no window in front/);
@@ -417,6 +417,23 @@ test('typing and Return are refused while the keyboard is known to be elsewhere'
   assert.equal(result.status, otherWindow, result.stderr);
   assert.match(result.stderr, /cannot tell whether a layer surface holds the keyboard/);
 
+  // Incomplete or unexpected answers: "cannot tell", refused.
+  for (const [settings, reason] of [
+    [{ lockedReply: '{\n    "locked": false\n' }, /cannot tell whether the screen is locked/],
+    [{ lockedReply: '{"locked": false, "x": 1}' }, /cannot tell whether the screen is locked/],
+    [{ lockedReply: 'false' }, /cannot tell whether the screen is locked/],
+    [{ layersReply: 'unknown\n' }, /cannot tell whether a layer surface/],
+    [{ layersReply: '0:junk\n' }, /cannot tell whether a layer surface/],
+    [{ layersReply: '0:\n0:\n' }, /cannot tell whether a layer surface/],
+    [{ layersReply: '' }, /cannot tell whether a layer surface/],
+    [{ layersReply: '01:x\n' }, /cannot tell whether a layer surface/],
+  ] as const) {
+    await device.control(settings);
+    result = await typeText(device, 'unclear');
+    assert.equal(result.status, otherWindow, `${JSON.stringify(settings)}: ${result.stderr}`);
+    assert.match(result.stderr, reason, JSON.stringify(settings));
+  }
+
   assert.deepEqual(
     (await desktopCalls(device)).filter((call) => call.program === 'wtype'),
     [],
@@ -429,6 +446,22 @@ test('typing and Return are refused while the keyboard is known to be elsewhere'
   result = await typeText(device, 'typed');
   assert.equal(result.status, 0, result.stderr);
   assert.equal(await device.typed(), 'typed');
+});
+
+test("a launched program's own 64, 65 or 69 never reads as 'nothing typed'", async (context) => {
+  const device = await standInDevice(context);
+  const { readFile: read, writeFile: write } = await import('node:fs/promises');
+  // A wtype wrapper that types, then exits with a status of the script's own.
+  const wrapper = join(device.programs, 'wtype');
+  const original = await read(wrapper, 'utf8');
+  for (const status of [64, 65, 69]) {
+    await write(wrapper, original.replace('exec ', '').trimEnd() + `\nexit ${status}\n`, {
+      mode: 0o755,
+    });
+    const result = await pressReturn(device);
+    assert.equal(result.status, 1, `wrapper status ${status}: ${result.stderr}`);
+  }
+  assert.equal(await device.typed(), '⏎⏎⏎', 'Return was pressed each time');
 });
 
 test('without a UTF-8 locale on the device, only ASCII text is typed', async (context) => {

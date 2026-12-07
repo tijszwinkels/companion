@@ -622,6 +622,14 @@ test('the private configuration keeps the host-key policy and refuses unclear tr
   assert.match(text, /^ {2}HostKeyAlgorithms ssh-ed25519-cert-v01@openssh\.com$/m);
   assert.match(text, /^ {2}CASignatureAlgorithms ssh-ed25519$/m);
 
+  // The smallest RSA host key accepted is kept too.
+  const rsa = checkResolvedConfiguration('d', resolved([...base, 'requiredrsasize 3072']));
+  assert.match(privateConfiguration('d', rsa), /^ {2}RequiredRSASize 3072$/m);
+  assert.throws(
+    () => checkResolvedConfiguration('d', resolved([...base, 'requiredrsasize 3072;x'])),
+    /RequiredRSASize is not a number/,
+  );
+
   // `none` (no global known-hosts file) is OpenSSH's own word, kept.
   const dedicated = checkResolvedConfiguration(
     'd',

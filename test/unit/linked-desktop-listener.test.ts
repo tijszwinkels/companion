@@ -172,7 +172,7 @@ test('linked desktop: screenshot and typing on the device, refused while the lin
   await world.microphone.stop();
   assert.equal(await interrupt(listener), 1, listener.output().slice(-2000));
   assert.deepEqual(
-    await processesNaming(join(machine!.directory, 'runtime', 'companion-link-')),
+    await processesNaming(join(machine!.directory, 'runtime', 'companion-link')),
     [],
   );
   assert.match(listener.output(), /Capture and processing stopped/);

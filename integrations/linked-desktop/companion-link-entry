@@ -87,13 +87,15 @@ case "$request" in
   *) refuse "unknown request" ;;
 esac
 
-# Pass a program's exit status on, except 255, which ssh reserves for its
-# own failures.
+# Pass a program's exit status on, except the statuses this script itself
+# uses: 255 is ssh's own, and 64, 65 and 69 tell the listener that nothing
+# was typed. A program that exits with one of them may have typed (a
+# wrapper around wtype, for example): it becomes 1, a plain failure.
 finish() {
   local status=$1
-  if ((status == 255)); then
-    status=1
-  fi
+  case "$status" in
+    255 | "$refused_status" | "$other_window_status" | "$no_session_status") status=1 ;;
+  esac
   exit "$status"
 }
 
@@ -177,7 +179,9 @@ query_output() {
 # The Lua code that lists mapped layer surfaces with exclusive keyboard
 # interactivity (wlr-layer-shell: 0 none, 1 exclusive, 2 on demand), as
 # "COUNT:NAMESPACE,…". A fixed string; nothing from the request is in it.
-readonly exclusive_layers_lua='local names = {} for _, layer in ipairs(hl.get_layers()) do if layer.mapped and layer.interactivity == 1 then names[#names + 1] = layer.namespace end end return #names .. ":" .. table.concat(names, ",")'
+# Any field of an unexpected type (another Hyprland version) gives
+# "unknown", which refuses.
+readonly exclusive_layers_lua='local names = {} for _, layer in ipairs(hl.get_layers()) do if type(layer.mapped) ~= "boolean" or type(layer.interactivity) ~= "number" then return "unknown" end if layer.mapped and layer.interactivity == 1 then names[#names + 1] = tostring(layer.namespace) end end return #names .. ":" .. table.concat(names, ",")'
 
 # Where the keyboard may NOT be. Hyprland (0.56) does not tell which
 # surface holds the keyboard: `activewindow` stays the same window when a
@@ -196,7 +200,9 @@ check_keyboard_not_taken() {
   if ((status == stopped_status)); then
     exit "$stopped_status"
   fi
-  if ((status != 0)) || [[ ! $output =~ \"locked\":[[:space:]]*(true|false) ]]; then
+  # The complete reply, and nothing else: {"locked": true|false}.
+  local lock_reply='^[[:space:]]*\{[[:space:]]*"locked":[[:space:]]*(true|false)[[:space:]]*\}[[:space:]]*$'
+  if ((status != 0)) || [[ ! $output =~ $lock_reply ]]; then
     printf 'companion-link: not typed: cannot tell whether the screen is locked\n' >&2
     exit "$other_window_status"
   fi
@@ -210,14 +216,15 @@ check_keyboard_not_taken() {
   if ((status == stopped_status)); then
     exit "$stopped_status"
   fi
-  local first=${output%%$'\n'*}
-  if ((status != 0)) || [[ ! $first =~ ^([0-9]{1,4}):(.*)$ ]]; then
+  # Exactly "0:" (none), or a count and the names on one line.
+  output=${output%$'\n'}
+  if ((status != 0)) || [[ $output == *$'\n'* || ! $output =~ ^(0:|([1-9][0-9]{0,3}):(.*))$ ]]; then
     printf 'companion-link: not typed: cannot tell whether a layer surface holds the keyboard (Hyprland with the Lua configuration is required)\n' >&2
     exit "$other_window_status"
   fi
-  if ((BASH_REMATCH[1] > 0)); then
+  if [[ $output != '0:' ]]; then
     # Namespaces come from other programs: shown with plain characters only.
-    local names=${BASH_REMATCH[2]//[^A-Za-z0-9._,-]/?}
+    local names=${BASH_REMATCH[3]//[^A-Za-z0-9._,-]/?}
     printf 'companion-link: not typed: the keyboard is in a layer surface (%s)\n' "${names:0:120}" >&2
     exit "$other_window_status"
   fi
@@ -243,11 +250,15 @@ utf8_locale() {
 }
 
 # The keyboard action may go ahead only into WINDOW (read from the input),
-# and only when the keyboard is not known to be elsewhere.
+# and only when the keyboard is not known to be elsewhere. Each check is a
+# snapshot: the window in front is checked last, right before wtype starts,
+# so the gap in which a switch goes unnoticed is as short as it can be
+# (README.md, "Known limit: keyboard focus").
 check_window_in_front() {
   local expected=$1
   local current
   local status
+  check_keyboard_not_taken
   current=$(window_in_front)
   status=$?
   if ((status == stopped_status)); then
@@ -261,7 +272,6 @@ check_window_in_front() {
     printf 'companion-link: not typed: another window is in front\n' >&2
     exit "$other_window_status"
   fi
-  check_keyboard_not_taken
 }
 
 # Run a desktop program while watching the input. It is stopped when the
@@ -307,15 +317,16 @@ run_watched() {
     finish "$status"
   fi
 
-  # The input ended or the time ran out: stop the program's whole group,
-  # for sure.
-  kill -TERM -- "-$program" 2>/dev/null
+  # The input ended or the time ran out: stop the program and its whole
+  # group, for sure. The program itself is signalled too: cancellation can
+  # come before setsid has made its group.
+  kill -TERM -- "-$program" "$program" 2>/dev/null
   local tries=0
-  while kill -0 -- "-$program" 2>/dev/null && ((tries < 20)); do
+  while { kill -0 -- "-$program" || kill -0 "$program"; } 2>/dev/null && ((tries < 20)); do
     sleep 0.1
     tries=$((tries + 1))
   done
-  kill -KILL -- "-$program" 2>/dev/null
+  kill -KILL -- "-$program" "$program" 2>/dev/null
   wait "$program" 2>/dev/null
   kill "$watcher" "$timer" 2>/dev/null
   wait "$watcher" "$timer" 2>/dev/null

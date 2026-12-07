@@ -37,7 +37,18 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import type { Dirent } from 'node:fs';
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -89,41 +100,87 @@ export interface DesktopLinkOptions {
   readyTimeoutMs?: number;
 }
 
+/** The directory, inside the runtime directory, that holds every link's own. */
+const linkParentName = 'companion-link';
+
+/** A link directory's name: "run-" and the six characters of mkdtemp. */
+const runDirectoryPattern = /^run-[A-Za-z0-9]{6}$/;
+
+/** The owner file: a process number on one line, written in one go. */
+const ownerPattern = /^([1-9][0-9]{0,9})\n$/;
+
+/** What a link directory may hold: its configuration, owner and sockets. */
+function isLinkArtifact(name: string): boolean {
+  return name === 'config' || name === 'owner' || /^s[0-9]{1,6}$/.test(name);
+}
+
 /**
- * Remove the `companion-link-*` directories of listeners that are gone:
- * their owner file names a process that no longer exists. A directory
- * without an owner file is removed only when it is older than a minute (it
- * may belong to a link that is starting right now).
+ * Remove the link directories of listeners that are gone. Only in the
+ * link's own parent directory, only directories named like ours, only when
+ * their owner file is a small regular file naming a process that no longer
+ * exists, and only when they hold nothing but link artifacts. Anything
+ * else, an owner file that is empty, too long or not a regular file (it is
+ * never opened then), is left alone.
  */
-async function reclaimStaleDirectories(runtimeDirectory: string): Promise<void> {
-  let names: string[] = [];
+async function reclaimStaleDirectories(parent: string): Promise<void> {
+  let entries: Dirent[] = [];
   try {
-    names = await readdir(runtimeDirectory);
+    entries = await readdir(parent, { withFileTypes: true });
   } catch {
     return;
   }
 
-  for (const name of names) {
-    if (!name.startsWith('companion-link-')) {
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !runDirectoryPattern.test(entry.name)) {
       continue;
     }
-    const directory = join(runtimeDirectory, name);
-    let stale = false;
+    const directory = join(parent, entry.name);
     try {
-      const owner = Number((await readFile(join(directory, 'owner'), 'utf8')).trim());
-      stale = Number.isInteger(owner) && owner > 0 && !processExists(owner);
-    } catch {
-      try {
-        const info = await stat(directory);
-        stale = info.isDirectory() && Date.now() - info.mtimeMs > 60_000;
-      } catch {
-        stale = false;
+      const owner = join(directory, 'owner');
+      const info = await lstat(owner);
+      if (!info.isFile() || info.size > 16) {
+        continue;
       }
-    }
-    if (stale) {
-      await rm(directory, { recursive: true, force: true });
+      const match = ownerPattern.exec(await readFile(owner, 'utf8'));
+      if (!match || processExists(Number(match[1]))) {
+        continue;
+      }
+      const names = await readdir(directory);
+      if (!names.every(isLinkArtifact)) {
+        continue;
+      }
+      for (const name of names) {
+        await rm(join(directory, name), { force: true });
+      }
+      await rmdir(directory);
+    } catch {
+      // Gone meanwhile, or not ours to judge: left alone.
     }
   }
+}
+
+/**
+ * The link's own parent directory in the runtime directory, made private
+ * when it does not exist yet. One that exists must be a real directory of
+ * this user, closed to everyone else.
+ */
+async function linkParent(runtimeDirectory: string): Promise<string> {
+  const parent = join(runtimeDirectory, linkParentName);
+  try {
+    await mkdir(parent, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+      throw error;
+    }
+  }
+  const info = await lstat(parent);
+  const ownUser = process.getuid ? info.uid === process.getuid() : true;
+  if (!info.isDirectory() || !ownUser || (info.mode & 0o077) !== 0) {
+    throw Error(
+      `--linked-desktop: ${parent} must be a directory of this user, closed to others (chmod 700)`,
+    );
+  }
+  return parent;
 }
 
 /** Whether a process with this number exists (of any user). */
@@ -185,13 +242,18 @@ export class DesktopLink extends EventEmitter {
 
     // Directories left by listeners that ended without closing (a crash)
     // are removed first.
-    await reclaimStaleDirectories(this.options.runtimeDirectory);
+    const parent = await linkParent(this.options.runtimeDirectory);
+    await reclaimStaleDirectories(parent);
 
     // mkdtemp creates the directory with mode 0700. A new name per start
     // means a socket left by a crashed listener can never be in the way.
-    // The owner file names this process, for the clean-up above.
-    this.controlDirectory = await mkdtemp(join(this.options.runtimeDirectory, 'companion-link-'));
-    await writeFile(join(this.controlDirectory, 'owner'), `${process.pid}\n`, { mode: 0o600 });
+    // The owner file names this process, for the clean-up above; it is
+    // written under another name and renamed, so it is never seen half
+    // written.
+    this.controlDirectory = await mkdtemp(join(parent, 'run-'));
+    const ownerDraft = join(this.controlDirectory, 'owner.draft');
+    await writeFile(ownerDraft, `${process.pid}\n`, { mode: 0o600 });
+    await rename(ownerDraft, join(this.controlDirectory, 'owner'));
     // The longest socket name this link will use (see holdOneConnection).
     // The limit is in bytes, as the kernel counts it.
     const longest = Buffer.byteLength(join(this.controlDirectory, 's999999'));
@@ -315,6 +377,9 @@ export class DesktopLink extends EventEmitter {
     });
     child.stdout!.destroy();
     child.stderr!.destroy();
+    // ssh has exited (or was killed): anything left in its group, such as
+    // a helper of the configuration, is ended too.
+    killGroup();
 
     if (timedOut) {
       throw Error(`--linked-desktop: ssh -G ${this.host} did not answer within 5 s`);

@@ -84,8 +84,10 @@ Window titles come back as JSON and are never sent back to the device.
 
 **Into the window it was meant for.** Right before typing starts, and again
 right before Return, the entry script checks that the window the listener
-named is in front; if you switched to another window meanwhile, nothing is
-typed. Once typing has started, it goes on into whatever has focus: switching
+named is in front, as its last step before `wtype`; if you had switched to
+another window, nothing is typed. These checks are snapshots: a switch in
+the few milliseconds between the last check and the first keystroke is not
+seen. Once typing has started, it goes on into whatever has focus: switching
 windows halfway through a long dictation sends the rest there, as on a local
 desktop.
 
@@ -146,6 +148,10 @@ and Return for "enter …", go into that surface. Before speaking "insert …"
 or "enter …", click into the window you mean. Companion's listener typing on
 a local desktop uses the same active-window check and has the same limit.
 
+All three checks (lock, exclusive layer, active window) are snapshots taken
+right before the keystroke, the active window last: a change in the
+milliseconds after them is not seen.
+
 ## Using another wtype
 
 Over SSH the entry script runs with the SSH server's own `PATH`, not your
@@ -158,14 +164,15 @@ first in the `PATH` of the `ForceCommand` line of step 2:
     ForceCommand PATH=/home/you/wtype:/usr/local/bin:/usr/bin exec /home/you/.local/bin/companion-link-entry
 ```
 
-`companion-link-check device` says which wtype the entry script will use.
+The checklist below shows which wtype the entry script will use.
 
 ## Supported configuration
 
 The link relies on a handful of SSH settings on both machines. Your
 machines keep their own SSH servers and clients; these settings are
-requirements, and `companion-link-check` (next section) verifies them. A
-set-up outside this list is not supported: the check says what to change.
+requirements. A set-up outside this list is not supported. The checklist
+at the end of this section helps to catch common mistakes; it proves
+nothing.
 
 **The device's SSH server**, for connections that arrive on its loopback
 (through the forward); the `Match Address 127.0.0.1,::1` block of step 2:
@@ -193,9 +200,13 @@ sets its one reverse forward itself).
 companion-tunnel` block of step 4): only the reverse forward
 (`AllowTcpForwarding remote`, `PermitListen 127.0.0.1:22022`, `PermitOpen
 none`, no Unix-socket forwarding, `GatewayPorts no`, `PermitTunnel no`), no
-X11 or agent forwarding, no terminal, `ForceCommand /usr/bin/false`, and
-`ClientAliveInterval` of at most a minute. Its key file holds the device's
-key with `restrict` and `permitlisten`.
+X11 or agent forwarding, no terminal, `ForceCommand /usr/bin/false`, no
+`DisableForwarding` (it would stop the forward too), and a keep-alive that
+drops a dead connection within about a minute: `ClientAliveInterval 15`
+and `ClientAliveCountMax 3` (a count of 0 never drops it, and the old
+connection then keeps the port). Its key file holds the device's key with
+`restrict,port-forwarding,permitlisten="127.0.0.1:22022"` (without
+`port-forwarding`, `restrict` refuses the forward).
 
 **The server's ssh client**, the `companion-device` Host entry the
 listener uses: `HostName 127.0.0.1` and the forwarded port, no
@@ -203,24 +214,75 @@ listener uses: `HostName 127.0.0.1` and the forwarded port, no
 as plain absolute paths (no spaces, no `%`) that hold the device's host key,
 and a key that opens without a passphrase.
 
-## Checking a set-up
+### Checklist
 
-`companion-link-check` reads the effective settings (`sshd -T` for the
-connection in question, `ssh -G` for the Host entry, the key file and the
-entry script) and prints `ok` or `FAIL` with what is set and what to change,
-per requirement. It changes nothing, and ends with status 1 when a
-requirement is not met. Run it after installation, and again after any
-change to an SSH configuration:
+A few commands to compare a set-up with the list above. They catch common
+mistakes; they prove nothing. Replace `you`, the port and the paths with
+yours.
+
+**On the device**, the SSH server for a connection through the forward
+(administrator rights):
 
 ```sh
-sudo integrations/linked-desktop/companion-link-check device --user you   # on the device (administrator rights: sshd -T)
-integrations/linked-desktop/companion-link-check device-client            # on the device, as you
-sudo integrations/linked-desktop/companion-link-check server              # on the server (administrator rights: sshd -T)
-integrations/linked-desktop/companion-link-check listener                 # on the server, as the listener's user
+sudo sshd -T -C user=you,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22 | grep -E '^(allowusers|authenticationmethods|passwordauthentication|kbdinteractiveauthentication|authorizedkeysfile|authorizedkeyscommand|authorizedprincipalsfile|trustedusercakeys|acceptenv|forcecommand|disableforwarding|permittty|permituserrc) '
 ```
 
-`--port` names another forwarded port than 22022, `--host` another Host
-entry, `--user` another account (the tunnel account for `server`).
+Expect exactly these lines, one each: `allowusers you`,
+`authenticationmethods publickey`, `passwordauthentication no`,
+`kbdinteractiveauthentication no`,
+`authorizedkeysfile .ssh/companion-link_authorized_keys`,
+`authorizedkeyscommand none`, `authorizedprincipalsfile none`,
+`trustedusercakeys none`, `acceptenv COMPANION_LINK_ACCEPTS_NO_VARIABLES`,
+`forcecommand /home/you/.local/bin/companion-link-entry` (or the `PATH=… exec
+…` form), `disableforwarding yes`, `permittty no`, `permituserrc no`. Run it
+again with `user=root` and with `addr=::1,laddr=::1`: the same lines.
+
+```sh
+cat ~/.ssh/companion-link_authorized_keys
+ls -l ~/.local/bin/companion-link-entry ~/.ssh/companion-link_authorized_keys
+env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sh -c 'command -v wtype hyprctl grim'
+locale -a | grep -i utf
+hyprctl repl 'return 1'
+ssh -G -o ClearAllForwardings=no companion-server | grep -E '^(hostname|user|forwardagent|forwardx11|localforward|remoteforward|dynamicforward) '
+```
+
+Expect: every key line starts with
+`restrict,from="127.0.0.1,::1",command="/home/you/.local/bin/companion-link-entry" ssh-`;
+the entry script `-rwxr-xr-x` and the key file `-rw-------`, both yours; three
+paths, the first being the wtype the entry script will use (with a `PATH=`
+in `ForceCommand`, put that PATH in the `env -i` line instead); at least one
+`….utf8` locale; `1` (run it in your desktop session, not over SSH);
+`hostname server.example`, `user companion-tunnel`, `forwardagent no`,
+`forwardx11 no` and no `…forward` lines.
+
+**On the server**, the SSH server for the tunnel account (administrator
+rights), and its key file:
+
+```sh
+sudo sshd -T -C user=companion-tunnel,host=device,addr=192.0.2.1,laddr=127.0.0.1,lport=22 | grep -E '^(allowtcpforwarding|disableforwarding|permitlisten|permitopen|allowstreamlocalforwarding|gatewayports|permittunnel|x11forwarding|allowagentforwarding|permittty|forcecommand|clientaliveinterval|clientalivecountmax) '
+sudo cat ~companion-tunnel/.ssh/authorized_keys
+```
+
+Expect: `allowtcpforwarding remote`, `disableforwarding no`,
+`permitlisten 127.0.0.1:22022`, `permitopen none`,
+`allowstreamlocalforwarding no`, `gatewayports no`, `permittunnel no`,
+`x11forwarding no`, `allowagentforwarding no`, `permittty no`,
+`forcecommand /usr/bin/false`, `clientaliveinterval 15`,
+`clientalivecountmax 3`; and the key line starting with
+`restrict,port-forwarding,permitlisten="127.0.0.1:22022" ssh-`.
+
+**On the server**, as the listener's user, its Host entry and the device's
+host key:
+
+```sh
+ssh -G companion-device | grep -E '^(hostname|port|proxycommand|proxyjump|knownhostscommand|hostkeyalias|userknownhostsfile) '
+ssh-keygen -lF companion-device
+```
+
+Expect: `hostname 127.0.0.1`, `port 22022`, `hostkeyalias companion-device`,
+known-hosts paths without spaces or `%`, and no proxy or known-hosts command
+(none, or `none`); a fingerprint equal to the one the device shows for
+`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`.
 
 ## Installation
 
@@ -408,8 +470,8 @@ Check the link from the server. It should print the window in front on the devic
 ssh companion-device activewindow
 ```
 
-**7. Check both machines** with `companion-link-check` (see "Checking a
-set-up" above): all four runs must end with `All requirements met.`
+**7. Go through the checklist** (end of "Supported configuration" above)
+on both machines.
 
 **8. Start the listener.**
 

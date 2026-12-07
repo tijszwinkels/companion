@@ -19,7 +19,8 @@
 // in for the reverse forward (test/linked-desktop-rig.ts).
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -41,6 +42,7 @@ import {
 } from '../linked-desktop-rig.ts';
 
 const windowAddress = '0x5a5a5a5a';
+const run = promisify(execFile);
 
 /** A link to the rig's device, closed after the test. */
 async function startLink(context: TestContext, rig: LinkedRig) {
@@ -219,7 +221,9 @@ test('lost between calls, then back again', async (context) => {
 
   // Only the current connection's socket is left, beside the configuration.
   const { readdir } = await import('node:fs/promises');
-  const [directory] = (await readdir(runtime)).filter((name) => name.startsWith('companion-link-'));
+  const [directory] = (await readdir(join(runtime, 'companion-link'))).map((name) =>
+    join('companion-link', name),
+  );
   const files = (await readdir(join(runtime, directory))).sort();
   // The configuration, the owner file and exactly one socket.
   assert.deepEqual(
@@ -486,7 +490,9 @@ test('a request never opens a connection of its own', async (context) => {
   // The shared connection's socket disappears while the link still counts
   // as connected: the request fails instead of connecting by itself.
   const { readdir, rm } = await import('node:fs/promises');
-  const [directory] = (await readdir(runtime)).filter((name) => name.startsWith('companion-link-'));
+  const [directory] = (await readdir(join(runtime, 'companion-link'))).map((name) =>
+    join('companion-link', name),
+  );
   // Every socket (named s1, s2, …), not the private configuration.
   for (const name of await readdir(join(runtime, directory))) {
     if (name !== 'config') {
@@ -607,25 +613,51 @@ test('a configuration helper that stays in the background does not hold up the s
   const started = await timed(link.start());
   assert.equal(started.error, undefined, String(started.error));
   assert.ok(started.ms < 3000, `${started.ms} ms, not the helper's ${marker} s`);
+
+  // The helper was ended with ssh's group, not left running.
+  const helpers = async () => {
+    const found: number[] = [];
+    for (const pid of await processesNaming(marker)) {
+      const commandLine = await read(`/proc/${pid}/cmdline`, 'utf8').catch(() => '');
+      if (commandLine.startsWith('sleep\u0000')) {
+        found.push(pid);
+      }
+    }
+    return found;
+  };
+  await eventually(async () => (await helpers()).length === 0, 3000, 'the helper to end');
 });
 
-test('directories left by a crashed listener are removed at the next start', async (context) => {
+test('directories left by a crashed listener are removed at the next start, nothing else', async (context) => {
   const rig = await linkedRig(context);
   const { mkdir: makeDirectory, writeFile: write, readdir } = await import('node:fs/promises');
   const runtime = await mkdtemp(join(rig.directory, 'rt-'));
+  const parent = join(runtime, 'companion-link');
+  await makeDirectory(parent, { mode: 0o700 });
 
-  // A process that has ended, for the owner of the stale directory.
+  // A process that has ended, for the owner of the stale directories.
   const ended = spawn('true');
   const endedPid = ended.pid!;
   await new Promise((resolve) => ended.once('close', resolve));
 
-  const stale = join(runtime, 'companion-link-stale1');
-  await makeDirectory(stale, { mode: 0o700 });
-  await write(join(stale, 'owner'), `${endedPid}\n`);
-  await write(join(stale, 'config'), 'Host x\n');
-  const living = join(runtime, 'companion-link-alive1');
-  await makeDirectory(living, { mode: 0o700 });
-  await write(join(living, 'owner'), `${process.pid}\n`);
+  /** A link directory with these files (name → content). */
+  const directory = async (name: string, files: Record<string, string>) => {
+    await makeDirectory(join(parent, name), { mode: 0o700 });
+    for (const [file, content] of Object.entries(files)) {
+      await write(join(parent, name, file), content);
+    }
+  };
+  await directory('run-stale1', { owner: `${endedPid}\n`, config: 'Host x\n', s3: '' });
+  await directory('run-alive1', { owner: `${process.pid}\n` });
+  await directory('run-empty1', { owner: '' });
+  await directory('run-other1', { owner: `${endedPid}\n`, 'notes.txt': 'keep me' });
+  await directory('somebody-else', { owner: `${endedPid}\n` });
+  // An owner that is a FIFO: never opened (it would block the start).
+  await directory('run-fifo11', {});
+  await run('mkfifo', [join(parent, 'run-fifo11', 'owner')]);
+  // Something in the runtime directory itself is never looked at.
+  await makeDirectory(join(runtime, 'companion-link-old'), { mode: 0o700 });
+  await write(join(runtime, 'companion-link-old', 'owner'), `${endedPid}\n`);
 
   const link = new DesktopLink({
     host: linkedHost,
@@ -634,10 +666,13 @@ test('directories left by a crashed listener are removed at the next start', asy
     log: () => {},
   });
   context.after(() => link.close());
-  await link.start();
+  const started = await timed(link.start());
+  assert.equal(started.error, undefined, String(started.error));
 
-  const names = await readdir(runtime);
-  assert.ok(!names.includes('companion-link-stale1'), names.join(' '));
-  assert.ok(names.includes('companion-link-alive1'), 'a living owner keeps its directory');
-  assert.equal(names.filter((name) => name.startsWith('companion-link-')).length, 2);
+  const names = (await readdir(parent)).sort();
+  assert.ok(!names.includes('run-stale1'), names.join(' '));
+  for (const kept of ['run-alive1', 'run-empty1', 'run-other1', 'somebody-else', 'run-fifo11']) {
+    assert.ok(names.includes(kept), `${kept} is left alone`);
+  }
+  assert.ok((await readdir(runtime)).includes('companion-link-old'));
 });

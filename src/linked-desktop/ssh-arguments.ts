@@ -13,7 +13,8 @@
  * to expect (HostKeyAlias, known_hosts). It is read once, at start, with
  * `ssh -G` (`checkResolvedConfiguration`): it must lead to this machine's
  * loopback without a proxy. From its answer only those settings (with the
- * host-key policy: RevokedHostKeys, HostKeyAlgorithms, CASignatureAlgorithms;
+ * host-key policy: RevokedHostKeys, HostKeyAlgorithms, CASignatureAlgorithms,
+ * RequiredRSASize;
  * a KnownHostsCommand is refused) are copied
  * into a private configuration file (`privateConfiguration`), and every ssh
  * of the link reads that file alone (`-F`): nothing else of the user's or
@@ -159,6 +160,8 @@ export interface LinkConfiguration {
   /** Which kinds of host keys and certificate signatures are accepted. */
   hostKeyAlgorithms: string | undefined;
   caSignatureAlgorithms: string | undefined;
+  /** The smallest RSA key accepted, in bits (RequiredRSASize). */
+  requiredRsaSize: string | undefined;
 }
 
 /**
@@ -222,7 +225,14 @@ export function checkResolvedConfiguration(host: string, output: string): LinkCo
     revokedHostKeys: one('revokedhostkeys'),
     hostKeyAlgorithms: one('hostkeyalgorithms'),
     caSignatureAlgorithms: one('casignaturealgorithms'),
+    requiredRsaSize: one('requiredrsasize'),
   };
+  if (
+    configuration.requiredRsaSize !== undefined &&
+    !/^[0-9]{1,5}$/.test(configuration.requiredRsaSize)
+  ) {
+    throw Error(`--linked-desktop ${host}: the Host entry's RequiredRSASize is not a number`);
+  }
 
   // A command that supplies host keys cannot be copied as a plain value,
   // and leaving it out would change which keys are trusted: refused.
@@ -326,6 +336,9 @@ export function privateConfiguration(host: string, configuration: LinkConfigurat
   }
   if (configuration.caSignatureAlgorithms !== undefined) {
     lines.push(`  CASignatureAlgorithms ${configuration.caSignatureAlgorithms}`);
+  }
+  if (configuration.requiredRsaSize !== undefined) {
+    lines.push(`  RequiredRSASize ${configuration.requiredRsaSize}`);
   }
   return lines.join('\n') + '\n';
 }

@@ -1215,9 +1215,9 @@ check and has the same limit.
 
 **Supported configuration.** The link relies on a short list of SSH settings
 on the device and the server (both SSH servers and both Host entries),
-listed in the guide's "Supported configuration";
-`integrations/linked-desktop/companion-link-check` verifies them at set-up
-and changes nothing. A set-up outside that list is not supported.
+listed in the guide's "Supported configuration", with a short checklist
+that helps to catch common mistakes (it proves nothing). A set-up outside
+that list is not supported.
 
 **Rule.** Everything is as [without a desktop](#running-without-a-desktop),
 except the screenshot at the end of speech and typing into the application
