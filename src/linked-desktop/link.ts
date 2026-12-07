@@ -78,10 +78,11 @@ const errorTailCharacters = 300;
 const defaultMaximumAnswerBytes = 3 * 1024 * 1024;
 
 /**
- * Unix socket paths are limited to 108 bytes, and ssh adds a temporary
- * suffix of about 20 characters while it creates the socket.
+ * Unix socket paths hold at most 107 bytes (108 with the closing NUL), and
+ * ssh creates the socket under a temporary name first: the path, a dot and
+ * 16 random characters (17 bytes more). 90 leaves exactly that room.
  */
-const maximumControlPathLength = 80;
+const maximumControlPathLength = 90;
 
 export type LinkState = 'connected' | 'not connected';
 
@@ -103,24 +104,27 @@ export interface DesktopLinkOptions {
 /** The directory, inside the runtime directory, that holds every link's own. */
 const linkParentName = 'companion-link';
 
-/** A link directory's name: "run-" and the six characters of mkdtemp. */
-const runDirectoryPattern = /^run-[A-Za-z0-9]{6}$/;
-
-/** The owner file: a process number on one line, written in one go. */
-const ownerPattern = /^([1-9][0-9]{0,9})\n$/;
+/**
+ * A link directory's name: "run-", the owning process's number, "-" and the
+ * six characters of mkdtemp. The number is in the name, so a directory whose
+ * start was cut off before its owner file was written can still be judged.
+ */
+const runDirectoryPattern = /^run-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/;
 
 /** What a link directory may hold: its configuration, owner and sockets. */
 function isLinkArtifact(name: string): boolean {
-  return name === 'config' || name === 'owner' || /^s[0-9]{1,6}$/.test(name);
+  return (
+    name === 'config' || name === 'owner' || name === 'owner.draft' || /^s[0-9]{1,6}$/.test(name)
+  );
 }
 
 /**
  * Remove the link directories of listeners that are gone. Only in the
- * link's own parent directory, only directories named like ours, only when
- * their owner file is a small regular file naming a process that no longer
- * exists, and only when they hold nothing but link artifacts. Anything
- * else, an owner file that is empty, too long or not a regular file (it is
- * never opened then), is left alone.
+ * link's own parent directory, only directories named like ours whose
+ * process (from the name) no longer exists, only when they hold nothing but
+ * link artifacts, and, when an owner file is there, only when it is a small
+ * regular file naming the same process (it is never opened otherwise).
+ * Anything else is left alone.
  */
 async function reclaimStaleDirectories(parent: string): Promise<void> {
   let entries: Dirent[] = [];
@@ -131,23 +135,25 @@ async function reclaimStaleDirectories(parent: string): Promise<void> {
   }
 
   for (const entry of entries) {
-    if (!entry.isDirectory() || !runDirectoryPattern.test(entry.name)) {
+    const named = runDirectoryPattern.exec(entry.name);
+    if (!entry.isDirectory() || !named || processExists(Number(named[1]))) {
       continue;
     }
     const directory = join(parent, entry.name);
     try {
-      const owner = join(directory, 'owner');
-      const info = await lstat(owner);
-      if (!info.isFile() || info.size > 16) {
-        continue;
-      }
-      const match = ownerPattern.exec(await readFile(owner, 'utf8'));
-      if (!match || processExists(Number(match[1]))) {
-        continue;
-      }
       const names = await readdir(directory);
       if (!names.every(isLinkArtifact)) {
         continue;
+      }
+      if (names.includes('owner')) {
+        const owner = join(directory, 'owner');
+        const info = await lstat(owner);
+        if (!info.isFile() || info.size > 16) {
+          continue;
+        }
+        if ((await readFile(owner, 'utf8')) !== `${named[1]}\n`) {
+          continue;
+        }
       }
       for (const name of names) {
         await rm(join(directory, name), { force: true });
@@ -250,7 +256,7 @@ export class DesktopLink extends EventEmitter {
     // The owner file names this process, for the clean-up above; it is
     // written under another name and renamed, so it is never seen half
     // written.
-    this.controlDirectory = await mkdtemp(join(parent, 'run-'));
+    this.controlDirectory = await mkdtemp(join(parent, `run-${process.pid}-`));
     const ownerDraft = join(this.controlDirectory, 'owner.draft');
     await writeFile(ownerDraft, `${process.pid}\n`, { mode: 0o600 });
     await rename(ownerDraft, join(this.controlDirectory, 'owner'));

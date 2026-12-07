@@ -671,3 +671,63 @@ test('the private configuration keeps the host-key policy and refuses unclear tr
     /cannot be told apart/,
   );
 });
+
+test('a first keyboard request that never left is "not typed", not interrupted', async () => {
+  const log = () => {};
+  const windowJson = JSON.stringify({
+    address: frame.screenshot.window.address,
+    class: 'editor',
+    title: 'Document',
+    at: [0, 0],
+    size: [100, 100],
+    monitor: 0,
+    mapped: true,
+    hidden: false,
+  });
+
+  // The focus check succeeds; then the link is down: the type request is
+  // refused before it is sent (no `request` on the error).
+  const intents: string[] = [];
+  const outcomes: string[] = [];
+  const activity = {
+    intentRecognized: (_id: number, intent: string) => intents.push(intent),
+    outcome: (_id: number, outcome: string) => outcomes.push(outcome),
+  };
+  const downAtType = {
+    runFor: () => async (file: string) => {
+      if (file === 'hyprctl') {
+        return Buffer.from(windowJson);
+      }
+      throw new LinkUnavailableError();
+    },
+  } as unknown as DesktopLink;
+  const typing = new TypingThroughLink(
+    new SendTextToApplication(log),
+    false,
+    downAtType,
+    log,
+    activity as never,
+  );
+  await typing.process({ ...frame, utterance: 'hello' }, signal());
+  assert.deepEqual(intents, ['TYPING_WITHOUT_LINK']);
+  assert.deepEqual(outcomes, ['skipped']);
+
+  // After the text went out, an unsent Return is still an interruption:
+  // the text was typed, Enter was not pressed.
+  const downAtReturn = {
+    runFor: () => async (file: string, args: string[]) => {
+      if (file === 'hyprctl') {
+        return Buffer.from(windowJson);
+      }
+      if (args[0] === '-k') {
+        throw new LinkUnavailableError();
+      }
+      return Buffer.alloc(0);
+    },
+  } as unknown as DesktopLink;
+  const enter = new TypingThroughLink(new EnterTextToApplication(log), true, downAtReturn, log);
+  await assert.rejects(
+    enter.process({ ...frame, utterance: 'go' }, signal()),
+    DeliveryInterruptedError,
+  );
+});

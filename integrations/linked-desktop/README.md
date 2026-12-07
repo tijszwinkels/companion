@@ -240,7 +240,7 @@ again with `user=root` and with `addr=::1,laddr=::1`: the same lines.
 ```sh
 cat ~/.ssh/companion-link_authorized_keys
 ls -l ~/.local/bin/companion-link-entry ~/.ssh/companion-link_authorized_keys
-env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sh -c 'command -v wtype hyprctl grim'
+env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sh -c 'for p in wtype hyprctl grim; do command -v "$p" || echo "$p: missing"; done'
 locale -a | grep -i utf
 hyprctl repl 'return 1'
 ssh -G -o ClearAllForwardings=no companion-server | grep -E '^(hostname|user|forwardagent|forwardx11|localforward|remoteforward|dynamicforward) '
@@ -248,8 +248,8 @@ ssh -G -o ClearAllForwardings=no companion-server | grep -E '^(hostname|user|for
 
 Expect: every key line starts with
 `restrict,from="127.0.0.1,::1",command="/home/you/.local/bin/companion-link-entry" ssh-`;
-the entry script `-rwxr-xr-x` and the key file `-rw-------`, both yours; three
-paths, the first being the wtype the entry script will use (with a `PATH=`
+the entry script `-rwxr-xr-x` and the key file `-rw-------`, both yours; three paths and no `…: missing` line, the wtype path being the one the entry
+script will use (with a `PATH=`
 in `ForceCommand`, put that PATH in the `env -i` line instead); at least one
 `….utf8` locale; `1` (run it in your desktop session, not over SSH);
 `hostname server.example`, `user companion-tunnel`, `forwardagent no`,
@@ -276,7 +276,7 @@ host key:
 
 ```sh
 ssh -G companion-device | grep -E '^(hostname|port|proxycommand|proxyjump|knownhostscommand|hostkeyalias|userknownhostsfile) '
-ssh-keygen -lF companion-device
+ssh-keygen -lF companion-device -f "$(ssh -G companion-device | awk '$1 == "userknownhostsfile" { print $2 }')"
 ```
 
 Expect: `hostname 127.0.0.1`, `port 22022`, `hostkeyalias companion-device`,

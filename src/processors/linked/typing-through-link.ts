@@ -77,6 +77,10 @@ export class TypingThroughLink implements UserSensorProcessor {
     // back: then Return may have been pressed, whatever ended the wait (the
     // link dropped, or the listener's own deadline or a pause ended it).
     let returnUnanswered = false;
+    // Whether any keyboard request has left for the device. Until one has,
+    // a link that is down means nothing was typed, even after typeText has
+    // marked the delivery as started.
+    let keyboardRequestSent = false;
     const linkRun = this.link.runFor(frame.screenshot.window.address);
     const run = async (
       file: string,
@@ -85,11 +89,15 @@ export class TypingThroughLink implements UserSensorProcessor {
       maxBuffer?: number,
     ) => {
       const isReturn = file === 'wtype' && args[0] === '-k';
+      const isKeyboard = file === 'wtype';
       if (isReturn) {
         returnUnanswered = true;
       }
       try {
         const answer = await linkRun(file, args, callSignal, maxBuffer);
+        if (isKeyboard) {
+          keyboardRequestSent = true;
+        }
         if (isReturn) {
           returnUnanswered = false;
         }
@@ -108,6 +116,9 @@ export class TypingThroughLink implements UserSensorProcessor {
         if (isReturn && (answered || neverSent)) {
           returnUnanswered = false;
         }
+        if (isKeyboard && !neverSent) {
+          keyboardRequestSent = true;
+        }
         throw error;
       }
     };
@@ -125,7 +136,15 @@ export class TypingThroughLink implements UserSensorProcessor {
       // Before any keyboard request (typeText's first focus check): nothing
       // was typed, and the link is down. Not an error: refused, with the
       // reason, as for a frame without a screenshot (TypingWithoutLink).
-      if (error instanceof LinkUnavailableError && !signal.aborted) {
+      // The same when the link went down between that check and the first
+      // keyboard request, which then never left (typeText reports it as
+      // interrupted, but nothing crossed the link).
+      const unsentFirstRequest =
+        error instanceof DeliveryInterruptedError &&
+        error.cause instanceof LinkUnavailableError &&
+        error.cause.request === undefined &&
+        !keyboardRequestSent;
+      if ((error instanceof LinkUnavailableError || unsentFirstRequest) && !signal.aborted) {
         this.log('skipped', `Not typed: ${linkNotConnected}`, frame.id);
         this.activity.intentRecognized?.(frame.id, 'TYPING_WITHOUT_LINK');
         this.activity.outcome?.(frame.id, 'skipped');

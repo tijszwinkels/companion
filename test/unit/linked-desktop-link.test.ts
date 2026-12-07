@@ -647,14 +647,23 @@ test('directories left by a crashed listener are removed at the next start, noth
       await write(join(parent, name, file), content);
     }
   };
-  await directory('run-stale1', { owner: `${endedPid}\n`, config: 'Host x\n', s3: '' });
-  await directory('run-alive1', { owner: `${process.pid}\n` });
-  await directory('run-empty1', { owner: '' });
-  await directory('run-other1', { owner: `${endedPid}\n`, 'notes.txt': 'keep me' });
+  const gone = `run-${endedPid}-`;
+  const alive = `run-${process.pid}-`;
+  // Reclaimed: an ended run, and runs whose start was cut off before the
+  // owner file was in place (an empty directory, only the draft).
+  await directory(`${gone}stale1`, { owner: `${endedPid}\n`, config: 'Host x\n', s3: '' });
+  await directory(`${gone}draft1`, { 'owner.draft': `${endedPid}\n` });
+  await directory(`${gone}empty0`, {});
+  // Left alone: a living process, an owner file that does not match the
+  // name, an empty owner file, anything that is not a link artifact.
+  await directory(`${alive}alive1`, { owner: `${process.pid}\n` });
+  await directory(`${gone}wrong1`, { owner: '1\n' });
+  await directory(`${gone}empty1`, { owner: '' });
+  await directory(`${gone}other1`, { owner: `${endedPid}\n`, 'notes.txt': 'keep me' });
   await directory('somebody-else', { owner: `${endedPid}\n` });
   // An owner that is a FIFO: never opened (it would block the start).
-  await directory('run-fifo11', {});
-  await run('mkfifo', [join(parent, 'run-fifo11', 'owner')]);
+  await directory(`${gone}fifo11`, {});
+  await run('mkfifo', [join(parent, `${gone}fifo11`, 'owner')]);
   // Something in the runtime directory itself is never looked at.
   await makeDirectory(join(runtime, 'companion-link-old'), { mode: 0o700 });
   await write(join(runtime, 'companion-link-old', 'owner'), `${endedPid}\n`);
@@ -670,8 +679,17 @@ test('directories left by a crashed listener are removed at the next start, noth
   assert.equal(started.error, undefined, String(started.error));
 
   const names = (await readdir(parent)).sort();
-  assert.ok(!names.includes('run-stale1'), names.join(' '));
-  for (const kept of ['run-alive1', 'run-empty1', 'run-other1', 'somebody-else', 'run-fifo11']) {
+  for (const removed of ['stale1', 'draft1', 'empty0']) {
+    assert.ok(!names.includes(`${gone}${removed}`), `${removed}: ${names.join(' ')}`);
+  }
+  for (const kept of [
+    `${alive}alive1`,
+    `${gone}wrong1`,
+    `${gone}empty1`,
+    `${gone}other1`,
+    'somebody-else',
+    `${gone}fifo11`,
+  ]) {
     assert.ok(names.includes(kept), `${kept} is left alone`);
   }
   assert.ok((await readdir(runtime)).includes('companion-link-old'));
