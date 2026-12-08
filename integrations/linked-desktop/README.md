@@ -94,7 +94,7 @@ desktop.
 **Typing that is cut off.** While the device types (or presses Return), the
 listener keeps the request's input open. If that input ends early (the
 listener gave up, or the link dropped), the entry script stops `wtype` at
-once. The start of the text may then already be typed. The listener reports
+once. The start of the text may then already be typed. Stopping the typing program does not recall keystrokes that were already sent: on a busy desktop a few characters can still arrive a moment after the request has ended. The listener reports
 the utterance as interrupted. If the link drops right after the listener
 asked for Return, Return may already have been pressed even though its
 answer was lost; the listener's log says so. Every program also has its own time limit on
@@ -218,13 +218,16 @@ and a key that opens without a passphrase.
 
 A few commands to compare a set-up with the list above. They catch common
 mistakes; they prove nothing. Replace `you`, the port and the paths with
-yours.
+yours. Newer OpenSSH versions (10 and later) print the setting names of
+`sshd -T` with capitals (`AllowUsers you`), older ones in lower case
+(`allowusers you`); the commands match both (`grep -i`), and the expected
+lines below are written in lower case. (`ssh -G` prints lower case in both.)
 
 **On the device**, the SSH server for a connection through the forward
 (administrator rights):
 
 ```sh
-sudo sshd -T -C user=you,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22 | grep -E '^(allowusers|authenticationmethods|passwordauthentication|kbdinteractiveauthentication|authorizedkeysfile|authorizedkeyscommand|authorizedprincipalsfile|trustedusercakeys|acceptenv|forcecommand|disableforwarding|permittty|permituserrc) '
+sudo sshd -T -C user=you,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22 | grep -i -E '^(allowusers|authenticationmethods|passwordauthentication|kbdinteractiveauthentication|authorizedkeysfile|authorizedkeyscommand|authorizedprincipalsfile|trustedusercakeys|acceptenv|forcecommand|disableforwarding|permittty|permituserrc) '
 ```
 
 Expect exactly these lines, one each: `allowusers you`,
@@ -243,7 +246,7 @@ ls -l ~/.local/bin/companion-link-entry ~/.ssh/companion-link_authorized_keys
 env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sh -c 'for p in wtype hyprctl grim; do command -v "$p" || echo "$p: missing"; done'
 locale -a | grep -i utf
 hyprctl repl 'return 1'
-ssh -G -o ClearAllForwardings=no companion-server | grep -E '^(hostname|user|forwardagent|forwardx11|localforward|remoteforward|dynamicforward) '
+ssh -G -o ClearAllForwardings=no companion-server | grep -i -E '^(hostname|user|forwardagent|forwardx11|localforward|remoteforward|dynamicforward) '
 ```
 
 Expect: every key line starts with
@@ -259,7 +262,7 @@ in `ForceCommand`, put that PATH in the `env -i` line instead); at least one
 rights), and its key file:
 
 ```sh
-sudo sshd -T -C user=companion-tunnel,host=device,addr=192.0.2.1,laddr=127.0.0.1,lport=22 | grep -E '^(allowtcpforwarding|disableforwarding|permitlisten|permitopen|allowstreamlocalforwarding|gatewayports|permittunnel|x11forwarding|allowagentforwarding|permittty|forcecommand|clientaliveinterval|clientalivecountmax) '
+sudo sshd -T -C user=companion-tunnel,host=device,addr=192.0.2.1,laddr=127.0.0.1,lport=22 | grep -i -E '^(allowtcpforwarding|disableforwarding|permitlisten|permitopen|allowstreamlocalforwarding|gatewayports|permittunnel|x11forwarding|allowagentforwarding|permittty|forcecommand|clientaliveinterval|clientalivecountmax) '
 sudo cat ~companion-tunnel/.ssh/authorized_keys
 ```
 
@@ -275,7 +278,7 @@ Expect: `allowtcpforwarding remote`, `disableforwarding no`,
 host key:
 
 ```sh
-ssh -G companion-device | grep -E '^(hostname|port|proxycommand|proxyjump|knownhostscommand|hostkeyalias|userknownhostsfile) '
+ssh -G companion-device | grep -i -E '^(hostname|port|proxycommand|proxyjump|knownhostscommand|hostkeyalias|userknownhostsfile) '
 ssh-keygen -lF companion-device -f "$(ssh -G companion-device | awk '$1 == "userknownhostsfile" { print $2 }')"
 ```
 
@@ -335,11 +338,12 @@ wins over a `ForceCommand` set for the whole device, such as
 `internal-sftp`). This
 also applies to an `ssh localhost` of your own. Check what the SSH server
 will really use for such a connection; the output must show exactly these
-values, whatever the rest of your configuration says:
+values, whatever the rest of your configuration says (newer OpenSSH versions
+print the names with capitals, `AllowUsers you`; `grep -i` finds both):
 
 ```sh
 sudo sshd -T -C addr=127.0.0.1,user=you,host=localhost,laddr=127.0.0.1,lport=22 \
-  | grep -E '^(allowusers|authenticationmethods|authorizedkeysfile|authorizedkeyscommand|authorizedprincipalsfile|trustedusercakeys|acceptenv|forcecommand|disableforwarding|permittty|passwordauthentication|kbdinteractiveauthentication) '
+  | grep -i -E '^(allowusers|authenticationmethods|authorizedkeysfile|authorizedkeyscommand|authorizedprincipalsfile|trustedusercakeys|acceptenv|forcecommand|disableforwarding|permittty|passwordauthentication|kbdinteractiveauthentication) '
 ```
 
 Expect `allowusers you`, `authenticationmethods publickey`,

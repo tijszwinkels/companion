@@ -387,6 +387,22 @@ export async function accepting(port: number): Promise<void> {
   }
 }
 
+/**
+ * The settings `sshd -T` printed, by name. Older OpenSSH versions print the
+ * names in lower case ("allowusers you"), newer ones (10.x) with capitals
+ * ("AllowUsers you"): the names are lower-cased here, the values kept.
+ */
+export function sshdSettings(output: string): Map<string, string> {
+  const settings = new Map<string, string>();
+  for (const line of output.split('\n')) {
+    const space = line.indexOf(' ');
+    if (space > 0) {
+      settings.set(line.slice(0, space).toLowerCase(), line.slice(space + 1));
+    }
+  }
+  return settings;
+}
+
 /** The integration guide (integrations/linked-desktop/README.md). */
 export const guidePath = join(root, 'integrations/linked-desktop/README.md');
 

@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
 import {
+  sshdSettings,
   deviceMatchBlock,
   guidePath,
   eventually,
@@ -933,14 +934,7 @@ test("the guide's device Match block wins over permissive settings for the forwa
       '-C',
       `addr=${address},user=${user},host=localhost,laddr=${address},lport=22`,
     ]);
-    const settings = new Map<string, string>();
-    for (const line of stdout.split('\n')) {
-      const space = line.indexOf(' ');
-      if (space > 0) {
-        settings.set(line.slice(0, space), line.slice(space + 1));
-      }
-    }
-    return settings;
+    return sshdSettings(stdout);
   };
 
   for (const address of ['127.0.0.1', '::1']) {
@@ -966,10 +960,10 @@ test("the guide's device Match block wins over permissive settings for the forwa
   assert.equal(elsewhere.get('acceptenv'), '*');
   assert.equal(elsewhere.get('forcecommand'), 'internal-sftp');
 
-  // The guide's check command reads these same names (none hidden by a
-  // stray space in its filter).
+  // The guide's checklist reads these same names (none hidden by a stray
+  // space in its filter), ignoring case: newer OpenSSH prints capitals.
   const guide = await readFile(guidePath, 'utf8');
-  const filter = /grep -E '\^\(([^)]*)\) '/.exec(guide);
+  const filter = /grep -i -E '\^\(([^)]*)\) '/.exec(guide);
   assert.ok(filter, 'the guide has the sshd -T filter');
   const names = filter[1].split('|');
   for (const name of [
@@ -986,4 +980,31 @@ test("the guide's device Match block wins over permissive settings for the forwa
     names.every((name) => /^[a-z]+$/.test(name)),
     names.join('|'),
   );
+});
+
+test('sshd -T output is read in both forms: lower-case names and capitals (OpenSSH 10)', () => {
+  // A sample in the form newer OpenSSH versions print.
+  const capitalised = [
+    'AllowUsers testuser',
+    'AllowTcpForwarding no',
+    'PermitTTY no',
+    'ForceCommand /home/user/.local/bin/companion-link-entry',
+    'AuthorizedKeysFile .ssh/companion-link_authorized_keys',
+    'ClientAliveInterval 15',
+    '',
+  ].join('\n');
+  const lower = capitalised
+    .split('\n')
+    .map((line) => line.replace(/^\S+/, (name) => name.toLowerCase()))
+    .join('\n');
+
+  for (const output of [capitalised, lower]) {
+    const settings = sshdSettings(output);
+    assert.equal(settings.get('allowusers'), 'testuser');
+    assert.equal(settings.get('allowtcpforwarding'), 'no');
+    assert.equal(settings.get('permittty'), 'no');
+    assert.equal(settings.get('forcecommand'), '/home/user/.local/bin/companion-link-entry');
+    assert.equal(settings.get('authorizedkeysfile'), '.ssh/companion-link_authorized_keys');
+    assert.equal(settings.get('clientaliveinterval'), '15');
+  }
 });

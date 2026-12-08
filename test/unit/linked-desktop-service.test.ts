@@ -24,6 +24,7 @@ import { LinkedScreenSensor } from '../../src/sensors/screen/linked-sensor.ts';
 import { ScreenUnavailableError } from '../../src/sensors/screen/sensor.ts';
 import { root } from '../headless-fixture.ts';
 import {
+  sshdSettings,
   accepting,
   eventually,
   guideBlock,
@@ -373,12 +374,7 @@ test("the guide's tunnel-account block wins over a permissive server", async (co
     '-C',
     `addr=192.0.2.9,user=${user},host=device,laddr=127.0.0.1,lport=22`,
   ]);
-  const settings = new Map(
-    stdout
-      .split('\n')
-      .filter((line) => line.includes(' '))
-      .map((line) => [line.slice(0, line.indexOf(' ')), line.slice(line.indexOf(' ') + 1)]),
-  );
+  const settings = sshdSettings(stdout);
   assert.equal(settings.get('permittunnel'), 'no');
   assert.equal(settings.get('gatewayports'), 'no');
   assert.equal(settings.get('allowtcpforwarding'), 'remote');
