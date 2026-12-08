@@ -110,6 +110,7 @@ export async function remote(phone: PhoneClient, request: Json): Promise<Json> {
 class BrowserMicrophone {
   streamId = '';
   private queue: Buffer[] = [];
+  private disposed = false;
   private timer?: ReturnType<typeof setInterval>;
 
   constructor(private readonly tab: PhoneClient) {
@@ -119,12 +120,23 @@ class BrowserMicrophone {
         this.halt();
       }
     });
+    // A closed connection ends the stream too, also when the gateway goes
+    // away before it could pass on the end. Otherwise the timer would keep
+    // the test process alive after the test.
+    tab.socket.on('close', () => {
+      this.dispose();
+    });
   }
 
   /** `audio-start`; the reply as the gateway gave it. */
   async start(): Promise<Json> {
     const reply = await remote(this.tab, { action: 'audio-start' });
     if (reply.type !== 'result') {
+      return reply;
+    }
+    // The connection may have closed (or cleanup run) while the reply was
+    // on its way: then no timer may start.
+    if (this.disposed) {
       return reply;
     }
     this.streamId = reply.result.streamId;
@@ -157,6 +169,13 @@ class BrowserMicrophone {
     await remote(this.tab, { action: 'audio-stop' });
   }
 
+  /** Stop for good: the connection closed or the test ended. */
+  dispose(): void {
+    this.disposed = true;
+    this.halt();
+  }
+
+  /** Stop sending; idempotent. */
   private halt(): void {
     clearInterval(this.timer);
     this.timer = undefined;
@@ -203,6 +222,9 @@ export async function headlessVoiceWorld(
   await otherTab.engine('state');
 
   const microphone = new BrowserMicrophone(listeningTab);
+  context.after(async () => {
+    microphone.dispose();
+  });
 
   // The latest state of every conversation, from the other tab's events.
   // An event carries the messages that changed, so every message each

@@ -46,8 +46,72 @@ export interface Child {
   exited: Promise<number | null>;
 }
 
+/**
+ * Every child started by `startChild` that has not ended yet. Cleanup stops
+ * them all before a temporary directory they write into is removed
+ * (`headlessMachine`), and the last-resort handler below ends them if this
+ * test process exits first.
+ */
+const running = new Set<Child>();
+
+/** How long a child may take to end after SIGINT before it is killed. */
+const exitBoundMs = 15_000;
+
+/**
+ * Machines being cleaned up, by HOME: no new child may start for them, also
+ * not from a test body that resumes after its timeout (see headlessMachine).
+ */
+const closedHomes = new Set<string>();
+
+function killAll(): void {
+  for (const child of running) {
+    killGroup(child, 'SIGKILL');
+  }
+}
+
+process.once('exit', killAll);
+
+// Children have groups of their own, so Ctrl+C (or a SIGTERM) to the test
+// run does not reach them: end them here, then end this process with the
+// same signal, as without these handlers.
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, () => {
+    killAll();
+    process.kill(process.pid, signal);
+  });
+}
+
+/**
+ * Signal a child's whole process group: the child and what it started in
+ * that group (for the listener: its recognition worker). Each child is
+ * started as the leader of its own group (`detached`), so this reaches
+ * nothing else. A process that makes a group of its own (Claude Code does)
+ * is not reached; the fixtures' agent and recogniser end on stdin EOF when
+ * the listener goes.
+ */
+function killGroup(child: Child, signal: NodeJS.Signals): void {
+  const pid = child.process.pid;
+  if (pid === undefined) {
+    return;
+  }
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // The group has already ended.
+  }
+}
+
 export function startChild(command: string, args: string[], env: NodeJS.ProcessEnv): Child {
-  const child = spawn(command, args, { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (env.HOME !== undefined && closedHomes.has(env.HOME)) {
+    throw Error('This test machine is being cleaned up; no new process may start');
+  }
+  // A group of its own (see killGroup); its output is still read here.
+  const child = spawn(command, args, {
+    cwd: root,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true,
+  });
   let output = '';
   child.stdout!.setEncoding('utf8');
   child.stderr!.setEncoding('utf8');
@@ -61,7 +125,12 @@ export function startChild(command: string, args: string[], env: NodeJS.ProcessE
   const exited = new Promise<number | null>((resolve) => {
     child.once('close', (code) => resolve(code));
   });
-  return { process: child, output: () => output, exited };
+  const started: Child = { process: child, output: () => output, exited };
+  running.add(started);
+  void exited.then(() => {
+    running.delete(started);
+  });
+  return started;
 }
 
 /** Wait until a child prints `text`, failing early if it exits first. */
@@ -74,12 +143,38 @@ export async function printed(child: Child, text: string, milliseconds = 20000):
   assert.ok(child.output().includes(text), `Expected "${text}" in:\n${child.output()}`);
 }
 
-/** Stop a child with SIGINT (unless it already ended) and return its exit code. */
+/**
+ * Stop a child with SIGINT (unless it already ended) and return its exit
+ * code. A child that has not ended within `exitBoundMs` is killed with its
+ * group and gives `null`, so a caller that expects 0 fails instead of
+ * waiting forever. Once the child has ended, whatever it left running in its
+ * group is killed too.
+ */
 export async function interrupt(child: Child): Promise<number | null> {
   if (child.process.exitCode === null && child.process.signalCode === null) {
     child.process.kill('SIGINT');
   }
-  return child.exited;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<'bound'>((resolve) => {
+    timer = setTimeout(() => resolve('bound'), exitBoundMs);
+  });
+  const result = await Promise.race([child.exited, bound]);
+  clearTimeout(timer);
+
+  if (result === 'bound') {
+    killGroup(child, 'SIGKILL');
+    await child.exited;
+    killGroup(child, 'SIGKILL');
+    return null;
+  }
+  killGroup(child, 'SIGKILL');
+  return result;
+}
+
+/** Stop every child still running (see `interrupt`), all at once. */
+export async function stopChildren(): Promise<void> {
+  await Promise.all([...running].map((child) => interrupt(child)));
 }
 
 /**
@@ -90,9 +185,45 @@ export async function interrupt(child: Child): Promise<number | null> {
  */
 export async function headlessMachine(context: Context, options: { llmBaseUrl?: string } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'companion-headless-'));
-  context.after(() => rm(directory, { recursive: true, force: true }));
-
+  // One cleanup, in this order: no new child may start for this machine;
+  // what the test registered with `beforeRemoval` (a browser) is closed;
+  // every child is stopped (they write into this directory until they have
+  // ended); then the directory is removed. Hooks run in the order they were
+  // registered and a failing hook skips the later ones, so none of this may
+  // depend on a hook registered after this one. Runs also after a failed
+  // assertion or a test's timeout.
   const home = join(directory, 'home');
+  const beforeRemoval: (() => Promise<unknown>)[] = [];
+  context.after(async () => {
+    closedHomes.add(home);
+    let disposeError: unknown;
+    try {
+      // A failure here must not keep the children running: it is reported
+      // once they are stopped and the directory is removed.
+      for (const dispose of beforeRemoval) {
+        try {
+          await dispose();
+        } catch (error) {
+          disposeError ??= error;
+        }
+      }
+      await stopChildren();
+    } finally {
+      // Both failures are reported when the removal fails too.
+      try {
+        await rm(directory, { recursive: true, force: true });
+      } catch (error) {
+        if (disposeError === undefined) {
+          throw error;
+        }
+        throw new AggregateError([disposeError, error], 'Machine cleanup failed');
+      }
+    }
+    if (disposeError !== undefined) {
+      throw disposeError;
+    }
+  });
+
   const runtime = join(directory, 'runtime');
   const binaries = join(directory, 'bin');
   const agents = join(home, 'companion', 'agents');
@@ -146,6 +277,13 @@ export async function headlessMachine(context: Context, options: { llmBaseUrl?: 
     config,
     controlSocket: join(runtime, 'companion', 'control.sock'),
     remoteState: join(home, 'companion', 'remote'),
+    /**
+     * Close `dispose` (for example a browser) in the machine's cleanup,
+     * before its children are stopped and its directory is removed.
+     */
+    beforeRemoval(dispose: () => Promise<unknown>): void {
+      beforeRemoval.push(dispose);
+    },
     /** The phrase the test recogniser answers for the next sound it is given. */
     async nextPhrase(text: string): Promise<void> {
       await writeFile(join(speech, 'next.txt'), text);
@@ -187,7 +325,8 @@ export async function startHeadlessCompanion(
     listenerArguments(machine.config, extra),
     machine.env,
   );
-  context.after(() => interrupt(listener));
+  // Stopped by the machine's cleanup (headlessMachine), before its
+  // directory is removed.
   await printed(listener, 'Without a desktop: paired browsers listen');
 
   const port = await freePort();
@@ -215,7 +354,6 @@ export async function startHeadlessCompanion(
     ],
     machine.env,
   );
-  context.after(() => interrupt(gateway));
   await printed(gateway, '[remote] Serving on');
 
   async function pairingCode(): Promise<string> {
