@@ -96,12 +96,33 @@ test('linked desktop: screenshot and typing on the device, refused while the lin
   assert.deepEqual(world.receivedBy('please look at this window'), [world.ids.y]);
 
   // A new conversation starts with the device's screenshot attached.
-  const agentRequest = async () =>
-    JSON.parse(await readFile(join(machine!.home, 'companion', 'agents', 'request.json'), 'utf8'));
+  // The synthetic agent writes request.json itself, in its own process: wait
+  // until it holds the request for the words just spoken (a half-written
+  // file is read again).
+  const agentRequest = async (words: string) => {
+    const path = join(machine!.home, 'companion', 'agents', 'request.json');
+    let found: { message: unknown } | undefined;
+    await eventually(
+      async () => {
+        try {
+          const request = JSON.parse(await readFile(path, 'utf8'));
+          if (JSON.stringify(request.message).includes(words)) {
+            found = request;
+          }
+        } catch {
+          // Not written yet, or being written.
+        }
+        return found !== undefined;
+      },
+      20_000,
+      `the agent's request for "${words}"`,
+    );
+    return found!;
+  };
   entry = await world.say('new session what is on my screen');
   assert.equal(entry.intent, 'START_CODING_AGENT_SESSION');
   await world.idle();
-  let request = await agentRequest();
+  let request = await agentRequest('what is on my screen');
   assert.match(JSON.stringify(request.message), /what is on my screen/);
   assert.match(JSON.stringify(request.message), /"type":"image"/, 'the screenshot is attached');
   assert.match(JSON.stringify(request.message), /stand-in-editor/);
@@ -129,7 +150,7 @@ test('linked desktop: screenshot and typing on the device, refused while the lin
   entry = await world.say('new session without a screen');
   assert.equal(entry.intent, 'START_CODING_AGENT_SESSION');
   await world.idle();
-  request = await agentRequest();
+  request = await agentRequest('without a screen');
   assert.match(JSON.stringify(request.message), /without a screen/);
   assert.doesNotMatch(JSON.stringify(request.message), /"type":"image"/);
   await world.shows(world.listeningTab, world.ids.y);
@@ -141,7 +162,12 @@ test('linked desktop: screenshot and typing on the device, refused while the lin
   await world.idle();
   assert.deepEqual(world.receivedBy('words while the link is down'), [world.ids.y]);
   assert.equal(await rig.typed(), typedBefore, 'nothing was typed');
-  assert.match(listener.output(), /No screenshot: the linked device is not connected/);
+  // The listener's log comes on its own stream: wait for the line.
+  await eventually(
+    async () => /No screenshot: the linked device is not connected/.test(listener.output()),
+    20_000,
+    'the log line about the missing screenshot',
+  );
 
   // Back again, without a restart.
   await rig.relay.restore();
