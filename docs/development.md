@@ -302,22 +302,22 @@ starting "This Companion runs without a desktop", or shown honestly (no
 switch for the computer's microphone); never a crash, hang or silent nothing.
 Without the option nothing changes.
 
-| Ability                                    | With a desktop          | Without a desktop                                                 |
-| ------------------------------------------ | ----------------------- | ----------------------------------------------------------------- |
-| Typed conversations, store, widgets, wakes | Yes                     | The same, through the gateway                                     |
-| Listening, Pause and Resume                | On; Pause/Resume        | On; Pause/Resume, one Pause for every listening browser           |
-| Computer's microphone switch               | Offered                 | Not offered (`computerAvailable: false`); requests refused        |
-| Listen here                                | Offered                 | Offered: the only microphones                                     |
-| Where speech goes                          | Desktop's or tab's view | The view of the tab that heard it                                 |
-| "insert …", "enter …"                      | Typed                   | Never typed: "Not typed: … runs without a desktop" in Activity    |
-| Other words, no intent model (default)     | —                       | A message to the conversation the tab shows; with none: not sent  |
-| Other words, `--intent-model`              | The model decides       | The model decides among non-typing intents, without a screenshot  |
-| Record into the text box                   | Desktop panel           | Refused (no microphone)                                           |
-| Sound feedback                             | `pw-play` cues          | Switch stays off; `toggle-sounds` refused                         |
-| Typing into applications                   | `wtype`                 | `paste`/`submit-utterance` refused                                |
-| Screenshots, media pause                   | `grim`/`hyprctl`, panel | None; `media-playback` refused                                    |
-| Panel browser, pop-out windows (agents)    | Native panel            | Agent gets `unsupported` "runs without a desktop", not "no panel" |
-| Widget pop-out                             | Native window           | Refused ("requires a Wayland desktop")                            |
+| Ability                                    | With a desktop          | Without a desktop                                                 | Linked desktop: connected / not connected (experimental)                                                     |
+| ------------------------------------------ | ----------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Typed conversations, store, widgets, wakes | Yes                     | The same, through the gateway                                     | As without a desktop                                                                                         |
+| Listening, Pause and Resume                | On; Pause/Resume        | On; Pause/Resume, one Pause for every listening browser           | As without a desktop                                                                                         |
+| Computer's microphone switch               | Offered                 | Not offered (`computerAvailable: false`); requests refused        | As without a desktop                                                                                         |
+| Listen here                                | Offered                 | Offered: the only microphones                                     | As without a desktop                                                                                         |
+| Where speech goes                          | Desktop's or tab's view | The view of the tab that heard it                                 | As without a desktop                                                                                         |
+| "insert …", "enter …"                      | Typed                   | Never typed: "Not typed: … runs without a desktop" in Activity    | Typed on the device, Sent / "Not typed: the linked device is not connected" in Activity, Skipped             |
+| Other words, no intent model (default)     | —                       | A message to the conversation the tab shows; with none: not sent  | As without a desktop (never typed), with the device's application in Activity / as without a desktop         |
+| Other words, `--intent-model`              | The model decides       | The model decides among non-typing intents, without a screenshot  | The model decides, typing included, with the device's screenshot / as without a desktop                      |
+| Record into the text box                   | Desktop panel           | Refused (no microphone)                                           | As without a desktop                                                                                         |
+| Sound feedback                             | `pw-play` cues          | Switch stays off; `toggle-sounds` refused                         | As without a desktop                                                                                         |
+| Typing into applications                   | `wtype`                 | `paste`/`submit-utterance` refused                                | `wtype` on the device for speech; `paste`/`submit-utterance` still refused / refused                         |
+| Screenshots, media pause                   | `grim`/`hyprctl`, panel | None; `media-playback` refused                                    | The device's window at speech end; agents of conversations started by speech get it / none; media as without |
+| Panel browser, pop-out windows (agents)    | Native panel            | Agent gets `unsupported` "runs without a desktop", not "no panel" | As without a desktop                                                                                         |
+| Widget pop-out                             | Native window           | Refused ("requires a Wayland desktop")                            | As without a desktop                                                                                         |
 
 The exact refusals, the speech rule, the options it cannot be combined with
 and its requirements are in the [desktop protocol](../src/desktop/README.md#running-without-a-desktop).
@@ -343,6 +343,41 @@ in the built browser shell against the same processes: pair, Pause and
 Resume, no switch for the computer's microphone, start a typed conversation,
 Listen here (Chromium's fake microphone) reaching that conversation, follow
 up, Stop, close and reopen.
+
+### Linked desktop (experimental)
+
+`npm start -- --headless --linked-desktop HOST` takes the screenshot at the
+end of speech and types "insert …"/"enter …" on another computer, the
+device, through one SSH connection the device holds to the server
+([rule and failure cases](../src/desktop/README.md#linked-desktop),
+[device setup](../integrations/linked-desktop/README.md)). It is
+experimental: the device's side was tried on a real Hyprland 0.56 desktop
+through `ssh localhost`, the listener's link code only against a stand-in
+device; it cannot tell which surface holds the keyboard (see the guide's
+known limit), and it **does not check that the listening browser and
+the linked device are the same machine** (one link; speech from any paired
+browser types on the linked device). Binding the two is a later step.
+
+The seam is the `RunCommand` that `src/sensors/screen/capture.ts` and
+`src/system/type-text.ts` already take: `src/linked-desktop/link.ts`
+supplies one that turns each `hyprctl`/`grim`/`wtype` call into a fixed
+request word with its values on standard input (`requests.ts`), and refuses
+everything else. Those two files are unchanged. Security-relevant lines
+are in `src/linked-desktop/requests.ts`, `ssh-arguments.ts` and
+`integrations/linked-desktop/companion-link-entry`.
+
+The SSH settings both machines must have are the guide's "Supported
+configuration": unusual SSH settings are requirements listed there, not cases
+to defend in code. The guide ends that section with a short checklist of
+commands to run on each machine; it helps to catch common mistakes and
+proves nothing.
+
+Tests run the entry script directly and through a private OpenSSH server
+started by the test (`test/linked-desktop-rig.ts`), with stand-in desktop
+programs and a relay that can cut, silence and restore the link. They need
+`ssh`, `sshd` and `ssh-keygen` (OpenSSH) and `bash` 5.1; nothing in `~/.ssh`
+is read or written. `npm run linked-desktop:demo` plays one case end to end
+and prints each step.
 
 ## Self-wake scheduling
 

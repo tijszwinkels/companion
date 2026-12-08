@@ -33,6 +33,9 @@ import { PiBackend } from './agents/pi-backend.ts';
 import { ClaudeCodeBackend } from './agents/claude/claude-backend.ts';
 import { AgentChoiceIntents } from './agents/choice-intents.ts';
 import { ActiveWindowSensor } from './sensors/screen/sensor.ts';
+import { LinkedScreenSensor } from './sensors/screen/linked-sensor.ts';
+import { DesktopLink } from './linked-desktop/link.ts';
+import { checkHostAlias } from './linked-desktop/ssh-arguments.ts';
 import { Transcriber } from './sensors/audio/transcriber.ts';
 import type { VoiceActivityDetector } from './sensors/audio/vad.ts';
 import { listen } from './sensors/audio/listener.ts';
@@ -80,6 +83,12 @@ const log: Log = (stage, detail, id) => {
  * sensor: frames carry no screenshot. No computer microphone and no manual
  * recording.
  *
+ * With a linked desktop (`link`, from `--linked-desktop`) the screen is the
+ * linked device's, captured through the link at the end of speech, and
+ * "insert …" / "enter …" type on the device through the link; while the
+ * link is down both answer as without a desktop (src/desktop/README.md,
+ * "Linked desktop").
+ *
  * The caller owns the returned objects and closes them in its `finally`,
  * exactly as in microphone mode. If loading fails, the transcriber is closed
  * here before the error is passed on.
@@ -90,6 +99,7 @@ async function startHeadlessSpeech(options: {
   config: Awaited<ReturnType<typeof loadConfig>>;
   pause: PauseControl;
   intentModel: boolean;
+  link?: DesktopLink;
   signal: AbortSignal;
 }): Promise<{ transcriber: Transcriber; pipeline: SensorPipeline; browsers: BrowserMicrophones }> {
   const { desktop, config, signal } = options;
@@ -109,6 +119,7 @@ async function startHeadlessSpeech(options: {
     log,
     activity,
     intentModel: options.intentModel,
+    linkedDesktop: options.link,
   });
   // Attached during `desktop.start()`, once the runtime has moved legacy
   // settings (the intent switches among them) into place, and before it
@@ -116,7 +127,13 @@ async function startHeadlessSpeech(options: {
   desktop.connectRouterAtStart(router);
 
   const transcriber = new Transcriber(config.asr);
-  const pipeline = new SensorPipeline({ transcriber, router }, log, signal, activity);
+  let pipeline: SensorPipeline;
+  if (options.link) {
+    const screen = new LinkedScreenSensor(options.link);
+    pipeline = new SensorPipeline({ screen, transcriber, router }, log, signal, activity);
+  } else {
+    pipeline = new SensorPipeline({ transcriber, router }, log, signal, activity);
+  }
 
   // Loaded only here, as in microphone mode: other modes need no ONNX runtime.
   const { VoiceActivityDetector } = await import('./sensors/audio/vad.ts');
@@ -170,6 +187,7 @@ async function main(): Promise<void> {
       'no-sounds': { type: 'boolean', default: false },
       'no-desktop': { type: 'boolean', default: false },
       headless: { type: 'boolean', default: false },
+      'linked-desktop': { type: 'string' },
       'intent-model': { type: 'boolean', default: false },
       'external-sessions': { type: 'boolean', default: false },
       'external-socket': { type: 'string' },
@@ -198,6 +216,11 @@ Usage: npm start -- [options]
                      widgets and the control socket for the gateway; paired
                      browsers listen ("Listen here"); no microphone of the
                      computer, screenshots, typing, sounds or pop-out windows
+  --linked-desktop HOST
+                     Experimental, with --headless: take the screenshot at the end
+                     of speech and type "insert …"/"enter …" on another computer,
+                     through the SSH connection it holds to this one (HOST is a
+                     Host entry of ~/.ssh/config; see integrations/linked-desktop)
   --intent-model     With --headless: classify speech with the configured intent
                      model (llm in the config); without it, speech that is not a
                      command goes to the conversation the listening tab shows
@@ -269,6 +292,12 @@ Other dictation never presses Enter. Start inside your Hyprland desktop session.
       const reason = error instanceof Error ? error.message : String(error);
       throw Error(`--headless needs a private XDG_RUNTIME_DIR: ${reason}`);
     }
+  }
+  if (values['linked-desktop'] !== undefined) {
+    if (!values.headless) {
+      throw Error('--linked-desktop applies only to --headless');
+    }
+    checkHostAlias(values['linked-desktop']);
   }
   if (values['intent-model'] && !values.headless) {
     throw Error(
@@ -376,6 +405,7 @@ Other dictation never presses Enter. Start inside your Hyprland desktop session.
   let desktop: DesktopRuntime | undefined;
   let external: ExternalSessionServer | undefined;
   let phone: PhoneAccessHook | undefined;
+  let link: DesktopLink | undefined;
   const pause = new PauseControl();
 
   // Automatic transcription cleanup: off unless the desktop loads a saved
@@ -392,7 +422,12 @@ Other dictation never presses Enter. Start inside your Hyprland desktop session.
       if (values.headless) {
         // The configured model name is shown only when it is used.
         const model = values['intent-model'] ? config.llm.model : 'no intent model';
-        log('start', `Companion · ${model} · headless: browsers listen, no desktop`);
+        const linkedHost = values['linked-desktop'];
+        if (linkedHost === undefined) {
+          log('start', `Companion · ${model} · headless: browsers listen, no desktop`);
+        } else {
+          log('start', `Companion · ${model} · headless: browsers listen, linked desktop`);
+        }
       } else {
         const mode = values.preview ? 'preview' : 'type into focused application';
         log('start', `Companion · ${config.llm.model} · ${mode}`);
@@ -424,12 +459,27 @@ Other dictation never presses Enter. Start inside your Hyprland desktop session.
       if (values.headless) {
         // A second listener stops here, before loading the recogniser.
         await desktop.claimDatabase();
+
+        // The linked desktop's link starts connecting now and keeps
+        // reconnecting in the background; nothing waits for the device.
+        // Its socket goes in the private runtime directory checked above.
+        const linkedHost = values['linked-desktop'];
+        if (linkedHost !== undefined) {
+          link = new DesktopLink({
+            host: linkedHost,
+            runtimeDirectory: process.env.XDG_RUNTIME_DIR!,
+            log: (detail) => log('link', detail),
+          });
+          await link.start();
+        }
+
         const speech = await startHeadlessSpeech({
           desktop,
           agents,
           config,
           pause,
           intentModel: values['intent-model'],
+          link,
           signal: controller.signal,
         });
         transcriber = speech.transcriber;
@@ -732,6 +782,8 @@ Other dictation never presses Enter. Start inside your Hyprland desktop session.
     // Every browser's period ends with shutdown; wait for their detectors.
     await browsers?.close();
     await pipeline?.idle();
+    // No request runs any more: end the linked desktop's connection.
+    await link?.close();
     await transcriber?.close();
     await external?.close();
     await agents.close();

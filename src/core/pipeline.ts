@@ -4,7 +4,7 @@ import type { Activity, TranscriptSource } from './activity.ts';
 import { notAdmitted, type CaptureAdmission } from '../capture-storage/policy.ts';
 import { failureOutcome } from './delivery-error.ts';
 import type { InspectableModule } from './module.ts';
-import type { ScreenSensor } from '../sensors/screen/sensor.ts';
+import { ScreenUnavailableError, type ScreenSensor } from '../sensors/screen/sensor.ts';
 import type { SpeechTranscriber, TranscriptionDiagnostic } from '../sensors/audio/transcriber.ts';
 import { VAD_SETTINGS } from '../sensors/audio/segmenter.ts';
 import { MIN_SPEECH_WINDOW_RMS } from '../sensors/audio/levels.ts';
@@ -29,6 +29,9 @@ export type PipelineDependencies = {
   /**
    * The computer's screen. Absent without a desktop (`--headless`): frames
    * then carry no screenshot (see `SensorFrame`), and nothing stands in for one.
+   * On a linked desktop it is the device's screen, which may have no screen
+   * at a given moment (`ScreenUnavailableError`): that frame then carries no
+   * screenshot either.
    */
   readonly screen?: ScreenSensor;
   readonly transcriber: SpeechTranscriber;
@@ -37,8 +40,9 @@ export type PipelineDependencies = {
 
 // Capture starts before its job reaches the worker. Store failures as values so
 // an early rejection cannot become an unhandled promise while the job is queued.
-// Without a screen sensor nothing is captured: `noScreen`, neither a
-// screenshot nor an error.
+// Without a screen sensor, or when the sensor has no screen right now (a
+// linked desktop whose link is down), nothing is captured: `noScreen`,
+// neither a screenshot nor an error.
 type CaptureResult = (
   | { screenshot: Screenshot; error?: never; noScreen?: never }
   | { error: unknown; screenshot?: never; noScreen?: never }
@@ -433,7 +437,16 @@ export class SensorPipeline implements InspectableModule {
             );
             return { screenshot, application: screenshot.window };
           },
-          (error) => ({ error, application }),
+          (error): CaptureResult => {
+            // A linked desktop whose link is down: no screen, as without a
+            // desktop. No other sensor throws this, so every other failed
+            // capture still fails the frame below.
+            if (error instanceof ScreenUnavailableError) {
+              this.log('screen', `No screenshot: ${error.message}`, id);
+              return { noScreen: true };
+            }
+            return { error, application };
+          },
         );
     } else {
       // No desktop: there is no screen to capture (see PipelineDependencies).

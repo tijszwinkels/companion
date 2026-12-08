@@ -4,6 +4,7 @@ import {
   hasScreenshot,
   isScreenlessProcessor,
   type RegisteredSensorProcessor,
+  type ScreenlessProcessor,
   type Intent,
   type IntentContext,
   type Log,
@@ -319,15 +320,22 @@ export class UserSensorRouter extends EventEmitter implements InspectableModule 
 
     // Validate the whole subscription before adding anything to the registry.
     // This prevents a failed registration from leaving some prefixes active.
-    const occupied = new Set(this.prefixes.map((route) => route.prefix));
+    const ownPrefixes = new Set<string>();
     for (const prefix of prefixes) {
       if (!prefix) {
         throw Error('Processor prefix must not be blank');
       }
-      if (occupied.has(prefix)) {
+      if (ownPrefixes.has(prefix)) {
         throw Error(`Duplicate prefix: ${prefix}`);
       }
-      occupied.add(prefix);
+      ownPrefixes.add(prefix);
+
+      const owners = this.prefixes
+        .filter((route) => route.prefix === prefix)
+        .map((route) => route.processor);
+      if (owners.length > 0 && !this.canSharePrefix(owners, processor)) {
+        throw Error(`Duplicate prefix: ${prefix}`);
+      }
     }
 
     this.registeredProcessors.set(processor.name, processor);
@@ -343,6 +351,51 @@ export class UserSensorRouter extends EventEmitter implements InspectableModule 
     // of subscription order. Sorting happens once, outside the routing path.
     this.prefixes.sort((left, right) => right.prefix.length - left.prefix.length);
     this.emit('change');
+  }
+
+  /**
+   * Two processors may share a prefix only when exactly one of them needs a
+   * screenshot and the other, screenless one says it stands in for frames
+   * without one (`sharesPrefixesWithoutScreenshot`): on a linked desktop
+   * "insert …" types when the frame has the device's screenshot, and is
+   * refused with the reason when it has none (src/processors/linked/).
+   * Every other repeated prefix is a mistake, as before.
+   */
+  private canSharePrefix(
+    owners: readonly UserSensorProcessor[],
+    processor: UserSensorProcessor,
+  ): boolean {
+    if (owners.length !== 1) {
+      return false;
+    }
+
+    const pair = [owners[0], processor];
+    const screenless = pair.filter((member) => isScreenlessProcessor(member));
+    if (screenless.length !== 1) {
+      return false;
+    }
+    return (screenless[0] as ScreenlessProcessor).sharesPrefixesWithoutScreenshot === true;
+  }
+
+  /**
+   * Which processor answers `prefix` for `frame`: its only owner, or, for a
+   * shared prefix (see `canSharePrefix`), the owner that needs a screenshot
+   * when the frame has one and the screenless owner when it has none.
+   */
+  private prefixOwner(prefix: string, frame: SensorFrame): UserSensorProcessor {
+    const owners = this.prefixes
+      .filter((route) => route.prefix === prefix)
+      .map((route) => route.processor);
+    if (owners.length === 1) {
+      return owners[0];
+    }
+
+    const screenless = owners.find((owner) => isScreenlessProcessor(owner));
+    const needsScreenshot = owners.find((owner) => !isScreenlessProcessor(owner));
+    if (hasScreenshot(frame)) {
+      return needsScreenshot!;
+    }
+    return screenless!;
   }
 
   /**
@@ -461,6 +514,10 @@ export class UserSensorRouter extends EventEmitter implements InspectableModule 
     for (const { prefix, processor } of this.prefixes) {
       const utterance = stripPrefix(frame.utterance, prefix);
       if (utterance === undefined) {
+        continue;
+      }
+      // A shared prefix has two routes; only the owner for this frame runs.
+      if (this.prefixOwner(prefix, frame) !== processor) {
         continue;
       }
 

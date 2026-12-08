@@ -308,9 +308,18 @@ export function listenerArguments(config: string, extra: string[]): string[] {
 export async function startHeadlessCompanion(
   context: Context,
   machine: HeadlessMachine,
-  options: { appDirectory?: string; intentModel?: boolean; allowMicrophone?: boolean } = {},
+  options: {
+    appDirectory?: string;
+    intentModel?: boolean;
+    allowMicrophone?: boolean;
+    /** `--linked-desktop HOST` (test/linked-desktop-rig.ts). */
+    linkedDesktop?: string;
+  } = {},
 ) {
   const extra = options.intentModel ? ['--headless', '--intent-model'] : ['--headless'];
+  if (options.linkedDesktop !== undefined) {
+    extra.push('--linked-desktop', options.linkedDesktop);
+  }
   const listener = startChild(
     process.execPath,
     listenerArguments(machine.config, extra),

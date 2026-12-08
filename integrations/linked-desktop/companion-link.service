@@ -1,0 +1,65 @@
+# Companion linked desktop: the device's side of the link (README.md beside
+# this file). A systemd user service on the device that holds one outgoing
+# SSH connection to the Companion server, with a reverse forward of this
+# computer's SSH port. The server reaches this computer only through that
+# forward, and only while this service runs.
+#
+# Before installing, replace the two placeholders:
+#   companion-server  a Host entry in this computer's ~/.ssh/config that names
+#                     the server, its user and this computer's key for it
+#   22022             the loopback port on the server that leads back here;
+#                     the same number as the listener's Host entry and the
+#                     server's permitlisten
+#
+#   install -Dm644 companion-link.service ~/.config/systemd/user/companion-link.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now companion-link.service
+#
+# Stop it to cut all access at once:   systemctl --user stop companion-link.service
+# Keep it from starting at the next login: systemctl --user disable companion-link.service
+
+[Unit]
+Description=Companion linked desktop: connection to the Companion server
+# Only while the graphical session runs: it starts and stops with it, and
+# does not start at all without it (for example from an SSH login).
+PartOf=graphical-session.target
+Requisite=graphical-session.target
+After=graphical-session.target
+# Keep retrying for as long as the session runs (see RestartSec).
+StartLimitIntervalSec=0
+
+[Service]
+# -f with ExitOnForwardFailure: ssh goes to the background only once the
+# forward exists on the server, so the service counts as started only then;
+# a start that stalls anywhere before (connecting, authenticating, the
+# forward) is ended after TimeoutStartSec and started again.
+Type=forking
+TimeoutStartSec=30
+# -N: no command on the server, only the forward. ExitOnForwardFailure: exit
+# (and be restarted) when the server's port cannot be bound, instead of
+# running on without a forward. ConnectTimeout: a server that accepts the
+# connection but does not answer fails within 10 seconds. ServerAlive: a
+# dead connection is noticed within about 15 seconds, and the forward closes
+# with it. ControlMaster/ControlPath: a connection of its own, never one
+# shared with other ssh processes, so stopping this service really closes
+# the forward. ClearAllForwardings=no: a `ClearAllForwardings yes` in this
+# computer's ssh configuration would silently drop the forward below. The
+# forward binds the server's loopback only, and leads to this computer's
+# loopback only.
+ExecStart=/usr/bin/ssh -f -N -T \
+    -o BatchMode=yes \
+    -o StrictHostKeyChecking=yes \
+    -o ExitOnForwardFailure=yes \
+    -o ClearAllForwardings=no \
+    -o ConnectTimeout=10 \
+    -o ControlMaster=no \
+    -o ControlPath=none \
+    -o ServerAliveInterval=5 \
+    -o ServerAliveCountMax=3 \
+    -R 127.0.0.1:22022:127.0.0.1:22 \
+    -- companion-server
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

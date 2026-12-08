@@ -1181,6 +1181,159 @@ for the model, a synthetic OpenAI-compatible server on loopback.
 (Chromium's fake microphone playing the same fixture) and sees the words
 reach the conversation the tab shows.
 
+### Linked desktop
+
+`npm start -- --headless --linked-desktop HOST` runs the listener without a
+desktop, as above, and uses another computer's desktop (the **device**, for
+example the user's laptop) for two things: the screenshot of the window in
+front at the end of speech, and typing dictated text into the application
+in front. The device holds one SSH connection to the server, with a reverse
+forward of its SSH port; the listener reaches the device only through that
+forward, with a key that may run only the device's entry script. Setting up
+the device, switching access off and removing it are described in the
+[linked desktop guide](../../integrations/linked-desktop/README.md).
+Without the option nothing changes.
+
+**Experimental.** The device's side (entry script, requests, service file)
+has been tried on a real Hyprland 0.56 desktop through `ssh localhost`; the
+listener's link code has run against a stand-in device only (stand-in
+`hyprctl`, `grim` and `wtype` behind a real OpenSSH server). It **does not
+check that the listening browser and the linked device are the same
+machine**: there is one link, and speech from any paired browser takes its
+screenshot from, and types on, the linked device. Binding a browser to its
+device is a later step.
+
+**Known limit: keyboard focus.** Before typing and Return the device checks
+the _active window_, the screen lock and layer surfaces with exclusive
+keyboard interactivity. Hyprland does not report which surface holds the
+keyboard, so a layer surface with on-demand keyboard interactivity that the
+user clicked into (Companion's own sidebar, a launcher) still receives the
+text. Details and the reasoning are in the
+[guide](../../integrations/linked-desktop/README.md#known-limit-keyboard-focus).
+The listener's local typing with a desktop uses the same active-window
+check and has the same limit.
+
+**Supported configuration.** The link relies on a short list of SSH settings
+on the device and the server (both SSH servers and both Host entries),
+listed in the guide's "Supported configuration", with a short checklist
+that helps to catch common mistakes (it proves nothing). A set-up outside
+that list is not supported.
+
+**Rule.** Everything is as [without a desktop](#running-without-a-desktop),
+except the screenshot at the end of speech and typing into the application
+in front, which happen on the device through the link. The link is
+**connected** or **not connected**. While connected, both work as with a
+desktop, on the device. While not connected, both answer exactly as without
+a desktop, with the reason "the linked device is not connected", and they
+work again when the link returns, without a restart. The state is logged
+once per change (`link  Linked desktop HOST: connected`, or `… the linked
+device is not connected (reason)`) and shows where the browser already shows
+refusals: the Activity entry of a refused "insert …" or "enter …". There is
+no other new interface.
+
+| Ability                                | Without a desktop                               | Linked, connected: what the user sees / an agent gets                                                                            | Linked, not connected                                                                        |
+| -------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Screenshot at the end of speech        | None; Activity names no application             | The device's window in front; Activity names its application. A conversation started by speech gets it attached, as on a desktop | None, as without a desktop; the log says "No screenshot: the linked device is not connected" |
+| "insert …"                             | "Not typed: … runs without a desktop" (Skipped) | Typed into the device's window in front (`SEND_TEXT_TO_APPLICATION`), Sent                                                       | "Not typed: the linked device is not connected" (`TYPING_WITHOUT_LINK`, Skipped)             |
+| "enter …"                              | The same                                        | Typed, then Enter (`ENTER_TEXT_TO_APPLICATION`), Sent                                                                            | The same as "insert …"                                                                       |
+| Plain words, no intent model (default) | A message to the conversation the tab shows     | The same (never typed), with the device's application in Activity                                                                | As without a desktop                                                                         |
+| Plain words, `--intent-model`          | The model decides, without a screenshot         | The model decides among this mode's intents, typing included, with the device's screenshot and the desktop's prompt              | As without a desktop                                                                         |
+| `paste`, `submit-utterance`            | Refused ("… cannot type into applications.")    | Refused, unchanged: desktop-only actions that no browser can send                                                                | Refused, unchanged                                                                           |
+| Spoken labels ("label previous …")     | Skipped                                         | Skipped, unchanged                                                                                                               | Skipped                                                                                      |
+| Everything else                        | As in the table above                           | As without a desktop                                                                                                             | As without a desktop                                                                         |
+
+What an agent gets is unchanged apart from the screenshot: a conversation
+started by speech while connected gets the device's screenshot and window
+as with a desktop; follow-ups carry none, as on a desktop. The agents'
+desktop tools, panel browser and pop-out windows stay absent.
+
+**When the link fails.** Every request through the link has a time bound:
+the caller's (five seconds for the screenshot, the length-aware typing
+budget of `type-text.ts`) and the link's own (10 seconds; typing 10 seconds
+plus 10 ms per character). Nothing waits for the device at start.
+
+| The link…                                   | Screenshot at speech end                                       | "insert …" / "enter …"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| is up                                       | Taken on the device                                            | Typed on the device, Sent                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| never came up, or dropped before speech end | None, at once (no request is made)                             | "Not typed: the linked device is not connected", Skipped                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| drops between screenshot and typing         | Taken                                                          | "Not typed: the linked device is not connected", Skipped: nothing was sent to the keyboard                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| the user switches windows before typing     | Taken                                                          | Nothing typed. Caught by the listener's focus check: Skipped, as on a desktop; caught by the device's own check right before typing: Interrupted, nothing typed (the log says another window was in front). A switch after typing started: the rest goes to the new window, as on a desktop                                                                                                                                                                                                                 |
+| drops during the screenshot                 | None, as soon as the request fails (no wait for the device)    | Refused as above, because the frame has no screenshot                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| drops during typing                         | Taken                                                          | Interrupted: Activity shows Interrupted ("some text may have been inserted"). The start of the text may be typed; the device stops typing when its side of the request ends. Stopping the typing program does not recall keystrokes that were already sent: on a busy desktop a few characters can still arrive a moment after the request has ended. Enter is not pressed if it had not been asked for yet; if the link drops right after Return was asked for, it may have been pressed (the log says so) |
+| goes silent (no answer)                     | None after the five-second capture bound ("no answer in time") | Nothing typed if the focus check times out (Error); interrupted if typing started. The shared connection notices the silence within about 15 seconds and reports not connected                                                                                                                                                                                                                                                                                                                              |
+| comes back                                  | Taken again, without a restart                                 | Typed again                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+
+A failure on the device itself (no visible window, focus changed during
+the capture, no graphical session, a refused request) fails the utterance
+as the same failure would on a local desktop. No case crashes the listener,
+loses a conversation or leaves a process behind: requests are killed and
+waited for when they end early, the shared connection is ended on stop, and
+if the listener dies the device's `hold` request ends with its input and the
+shared ssh process exits by itself.
+
+**What crosses the link (the rule for text).** SSH joins a command's words
+into one string that a shell on the device parses, and dictated text and
+window titles are untrusted. So:
+
+1. The SSH command is always exactly one fixed word: `hold`, `activewindow`,
+   `monitors`, `screenshot`, `type` or `key-return`
+   (`src/linked-desktop/requests.ts`, `ssh-arguments.ts`). The host is a
+   checked `Host` name from `~/.ssh/config`.
+2. Every value goes on standard input: the screenshot's scale and rectangle
+   as one line of numbers (bounded: at most 1280 pixels a side after
+   scaling); for typing and Return first the address of the window they
+   are for, then the text as its byte count on one line and exactly those
+   bytes (at most 64 KiB, valid UTF-8, no control characters).
+3. The listener refuses any other program or argument shape before
+   anything is sent; the device's entry script
+   (`integrations/linked-desktop/companion-link-entry`) checks the word and
+   every value again against fixed patterns and passes each to the program
+   as one argument. Nothing is evaluated or word-split.
+4. Right before typing starts and right before Return, the entry script
+   checks that the window named is in front; if not, nothing is typed.
+   (Once typing has started, a window switch halfway sends the rest of the
+   text to the new window, as on a local desktop.) Each
+   program on the device runs in a process group of its own, has its own
+   time limit, and is stopped with its group (or not started) when its
+   request's input ends early.
+5. Answers (the window's title and application) come back as JSON, are
+   parsed on the server, and are never sent back to the device. Text typed
+   from them has its control characters replaced, as on a desktop.
+
+The listener's options always include `BatchMode=yes`,
+`StrictHostKeyChecking=yes` (the device's host key must already be known,
+so nothing that took over the forwarded port can pose as the device),
+`ClearAllForwardings=yes`, `ForwardAgent=no` and `PermitLocalCommand=no`;
+a request through the shared connection also gets `ProxyCommand=false`, so
+it fails instead of opening a connection of its own when the shared one is
+gone. At start the listener asks `ssh -G HOST` where the entry leads and
+refuses anything but this machine's loopback without a proxy; it copies
+only the destination, user, keys and host-key settings (known-hosts files, RevokedHostKeys,
+HostKeyAlgorithms, CASignatureAlgorithms; a KnownHostsCommand or an
+ambiguous path is refused) into a private
+configuration file that every ssh of the link reads alone, so nothing else
+of the SSH configuration (SendEnv, SetEnv, LocalCommand, a later edit)
+applies. ssh runs with only `HOME`, `PATH`, `USER` and `LOGNAME`.
+
+`--linked-desktop` requires `--headless`; the `Host` name must consist of
+letters, digits, `.`, `-` and `_`. The shared connection's socket is in a
+new private directory under `XDG_RUNTIME_DIR`, removed on stop.
+
+Tests: `test/unit/linked-desktop-requests.test.ts` (what may cross, the ssh
+command lines, the shared prefix), `linked-desktop-entry.test.ts` (the entry
+script's table: accepted, refused, hostile requests and input, missing
+session variables, typing stopped early; and through a real sshd),
+`linked-desktop-link.test.ts` (function × link state over real ssh: connected,
+never connected, lost between calls, lost during the call, back again,
+silent; time bounds, cancellation, no process left after stop or a crash),
+`linked-desktop-service.test.ts` (the service file's command line as a real
+reverse forward with the guide's server key line) and
+`linked-desktop-listener.test.ts` (the real listener and gateway with a
+browser-style stream). The device is a stand-in
+(`test/linked-desktop-rig.ts`) behind a private OpenSSH server started by
+the test, with a relay that stands in for the forward and can be cut,
+silenced and restored.
+
 ## Agent sessions
 
 The panel tab controls use a local 1.25× scale on top of the host theme. At the

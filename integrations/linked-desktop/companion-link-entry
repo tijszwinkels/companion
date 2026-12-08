@@ -1,0 +1,532 @@
+#!/usr/bin/env bash
+# companion-link-entry: the only program the Companion server's key may run
+# on this computer (the linked device). See README.md beside this file.
+#
+# SECURITY BOUNDARY. Every line of this file is part of it.
+#
+# It is named by a forced command in ~/.ssh/companion-link_authorized_keys
+# (see README.md for the sshd Match block that uses that file):
+#
+#   restrict,from="127.0.0.1,::1",command="$HOME/.local/bin/companion-link-entry" ssh-ed25519 AAAA… companion-server
+#
+# so sshd runs it instead of whatever the server asked for, and puts the
+# server's request in SSH_ORIGINAL_COMMAND. That request must be exactly one
+# word from the list below; every value comes on standard input and is
+# checked against a fixed pattern before it becomes one argument of the
+# program. Nothing from the request or the input is ever evaluated by a
+# shell, used as a program name or word-split.
+#
+#   hold          answer "companion-link ready", then wait for the end of
+#                 input (keeps the server's shared connection open)
+#   activewindow  hyprctl -j activewindow
+#   monitors      hyprctl -j monitors
+#   screenshot    input: "SCALE X Y WIDTH HEIGHT\n"
+#                 grim -t png -s SCALE -g "X,Y WIDTHxHEIGHT" -
+#   type          input: "WINDOW\n", "BYTES\n", then exactly BYTES bytes of
+#                 UTF-8 text; wtype -d 1 -- TEXT
+#   key-return    input: "WINDOW\n"; wtype -k Return
+#
+# WINDOW is the address of the window the keyboard action is for. Right
+# before typing starts, or before Return, the window in front is checked
+# again here; if it is another one, nothing is typed. Nothing is typed
+# either while the screen is locked or while a layer surface with exclusive
+# keyboard interactivity is mapped. Hyprland does not say which surface
+# holds the keyboard, so a layer surface with on-demand interactivity that
+# the user clicked into is NOT caught (README.md, "Known limit: keyboard
+# focus"). wtype runs under a UTF-8 locale of this computer; without one,
+# only ASCII text is typed. For every request the
+# server keeps the input open until the answer: if it ends earlier (the
+# server gave up, or the link dropped), the program is stopped, or not
+# started at all. Every program runs with a time limit.
+#
+# Exit status: the program's (255 becomes 1: ssh uses 255 for its own
+# failures; 124 means its time limit), 64 for a refused request or value,
+# 65 when nothing was typed because of the window in front, the keyboard
+# (locked, an exclusive layer, cannot tell) or a missing UTF-8 locale, 69
+# when no graphical session is
+# found, 75 when a program was stopped (or not started) because the input
+# ended early.
+#
+# Programs are found through PATH as sshd sets it; to use another wtype
+# (for example the patched one), set PATH in the forced command:
+#   command="PATH=$HOME/wtype:/usr/local/bin:/usr/bin exec $HOME/.local/bin/companion-link-entry"
+
+set -u
+umask 077
+export LC_ALL=C
+
+readonly refused_status=64
+readonly other_window_status=65
+readonly no_session_status=69
+readonly stopped_status=75
+readonly maximum_text_bytes=65536
+# Seconds a query (hyprctl, grim) or Return may take on this computer.
+readonly query_seconds=10
+readonly return_seconds=5
+
+refuse() {
+  printf 'companion-link: refused: %s\n' "$1" >&2
+  exit "$refused_status"
+}
+
+no_session() {
+  printf 'companion-link: no graphical session: %s\n' "$1" >&2
+  exit "$no_session_status"
+}
+
+# `wait -n -p` (typing) needs bash 5.1.
+if ((BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1))); then
+  refuse "bash 5.1 or later is required"
+fi
+
+# The request: one word, compared as a whole string. `case` does not split
+# or expand the value it compares.
+request=${SSH_ORIGINAL_COMMAND-}
+case "$request" in
+  hold | activewindow | monitors | screenshot | type | key-return) ;;
+  *) refuse "unknown request" ;;
+esac
+
+# Pass a program's exit status on, except the statuses this script itself
+# uses: 255 is ssh's own, and 64, 65 and 69 tell the listener that nothing
+# was typed. A program that exits with one of them may have typed (a
+# wrapper around wtype, for example): it becomes 1, a plain failure.
+finish() {
+  local status=$1
+  case "$status" in
+    255 | "$refused_status" | "$other_window_status" | "$no_session_status") status=1 ;;
+  esac
+  exit "$status"
+}
+
+# Read one line of at most MAX bytes into the variable NAME, within ten
+# seconds in all. A longer line, a NUL byte, or no line is refused. One byte
+# at a time, with NUL as the delimiter: a NUL byte then shows as an empty
+# value (a whole-line `read`, or `read -N`, would drop it silently).
+read_line() {
+  # The locals have names no caller uses, so `printf -v` sets the caller's.
+  local read_line_name=$1
+  local read_line_max=$2
+  local read_line_what=$3
+  local read_line_value=''
+  local read_line_byte
+  local read_line_until=$((SECONDS + 10))
+  local read_line_left
+  while :; do
+    read_line_left=$((read_line_until - SECONDS))
+    if ((read_line_left <= 0)); then
+      refuse "no $read_line_what"
+    fi
+    if ! IFS= read -r -d '' -n 1 -t "$read_line_left" read_line_byte; then
+      refuse "no $read_line_what"
+    fi
+    if [[ -z $read_line_byte ]]; then
+      refuse "invalid $read_line_what"
+    fi
+    if [[ $read_line_byte == $'\n' ]]; then
+      break
+    fi
+    read_line_value+=$read_line_byte
+    if ((${#read_line_value} > read_line_max)); then
+      refuse "invalid $read_line_what"
+    fi
+  done
+  printf -v "$read_line_name" '%s' "$read_line_value"
+}
+
+# The address of the window in front, from hyprctl's JSON: the line that
+# starts with its "address" key (window titles are JSON strings, so their
+# text can never start a line). hyprctl runs watched, like every program
+# here: if the input ends meanwhile, it is stopped. Prints the address and
+# returns 0; returns the stopped status when the input ended, 1 otherwise.
+window_in_front() {
+  local output
+  local status
+  local line
+  output=$(run_watched "$query_seconds" hyprctl -j activewindow)
+  status=$?
+  if ((status == stopped_status)); then
+    return "$stopped_status"
+  fi
+  if ((status != 0)); then
+    return 1
+  fi
+  while IFS= read -r line; do
+    if [[ $line =~ ^\{?[[:space:]]*\"address\":[[:space:]]*\"(0x[0-9a-fA-F]{1,16})\" ]]; then
+      printf '%s' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done <<<"$output"
+  return 1
+}
+
+# Run a query program watched (run_watched) and print its output; returns
+# the stopped status when the input ended, 1 when it failed, 0 otherwise.
+query_output() {
+  local output
+  local status
+  output=$(run_watched "$query_seconds" "$@")
+  status=$?
+  if ((status == stopped_status)); then
+    return "$stopped_status"
+  fi
+  if ((status != 0)); then
+    return 1
+  fi
+  printf '%s' "$output"
+}
+
+# The Lua code that lists mapped layer surfaces with exclusive keyboard
+# interactivity (wlr-layer-shell: 0 none, 1 exclusive, 2 on demand), as
+# "COUNT:NAMESPACE,…". A fixed string; nothing from the request is in it.
+# Any field of an unexpected type (another Hyprland version) gives
+# "unknown", which refuses.
+readonly exclusive_layers_lua='local names = {} for _, layer in ipairs(hl.get_layers()) do if type(layer.mapped) ~= "boolean" or type(layer.interactivity) ~= "number" then return "unknown" end if layer.mapped and layer.interactivity == 1 then names[#names + 1] = tostring(layer.namespace) end end return #names .. ":" .. table.concat(names, ",")'
+
+# Where the keyboard may NOT be. Hyprland (0.56) does not tell which
+# surface holds the keyboard: `activewindow` stays the same window when a
+# layer surface (a sidebar, a launcher, a notification) takes the keyboard.
+# Two cases are known for certain, and refused:
+#   - the session is locked: the lock screen holds the keyboard;
+#   - a mapped layer surface with exclusive keyboard interactivity: Hyprland
+#     gives it the keyboard and does not let focus move away.
+# Not caught: a layer surface with on-demand keyboard interactivity that the
+# user clicked into (README.md, "Known limit: keyboard focus").
+check_keyboard_not_taken() {
+  local output
+  local status
+  output=$(query_output hyprctl -j locked)
+  status=$?
+  if ((status == stopped_status)); then
+    exit "$stopped_status"
+  fi
+  # The complete reply, and nothing else: {"locked": true|false}.
+  local lock_reply='^[[:space:]]*\{[[:space:]]*"locked":[[:space:]]*(true|false)[[:space:]]*\}[[:space:]]*$'
+  if ((status != 0)) || [[ ! $output =~ $lock_reply ]]; then
+    printf 'companion-link: not typed: cannot tell whether the screen is locked\n' >&2
+    exit "$other_window_status"
+  fi
+  if [[ ${BASH_REMATCH[1]} == true ]]; then
+    printf 'companion-link: not typed: the screen is locked\n' >&2
+    exit "$other_window_status"
+  fi
+
+  output=$(query_output hyprctl repl "$exclusive_layers_lua")
+  status=$?
+  if ((status == stopped_status)); then
+    exit "$stopped_status"
+  fi
+  # Exactly "0:" (none), or a count and the names on one line.
+  output=${output%$'\n'}
+  if ((status != 0)) || [[ $output == *$'\n'* || ! $output =~ ^(0:|([1-9][0-9]{0,3}):(.*))$ ]]; then
+    printf 'companion-link: not typed: cannot tell whether a layer surface holds the keyboard (Hyprland with the Lua configuration is required)\n' >&2
+    exit "$other_window_status"
+  fi
+  if [[ $output != '0:' ]]; then
+    # Namespaces come from other programs: shown with plain characters only.
+    local names=${BASH_REMATCH[3]//[^A-Za-z0-9._,-]/?}
+    printf 'companion-link: not typed: the keyboard is in a layer surface (%s)\n' "${names:0:120}" >&2
+    exit "$other_window_status"
+  fi
+}
+
+# A UTF-8 locale that exists on this computer, for wtype: it reads its text
+# through the C library, which decodes nothing but ASCII under the C
+# locale this script uses for its own checks. Prints nothing when there is
+# none.
+utf8_locale() {
+  local name
+  local fallback=''
+  while IFS= read -r name; do
+    if [[ $name =~ ^C\.(utf8|UTF-8)$ ]]; then
+      printf '%s' "$name"
+      return
+    fi
+    if [[ -z $fallback && $name =~ ^[A-Za-z_]+\.(utf8|UTF-8)$ ]]; then
+      fallback=$name
+    fi
+  done < <(timeout 3 locale -a 2>/dev/null)
+  printf '%s' "$fallback"
+}
+
+# The keyboard action may go ahead only into WINDOW (read from the input),
+# and only when the keyboard is not known to be elsewhere. Each check is a
+# snapshot: the window in front is checked last, right before wtype starts,
+# so the gap in which a switch goes unnoticed is as short as it can be
+# (README.md, "Known limit: keyboard focus").
+check_window_in_front() {
+  local expected=$1
+  local current
+  local status
+  check_keyboard_not_taken
+  current=$(window_in_front)
+  status=$?
+  if ((status == stopped_status)); then
+    exit "$stopped_status"
+  fi
+  if ((status != 0)); then
+    printf 'companion-link: not typed: no window in front\n' >&2
+    exit "$other_window_status"
+  fi
+  if [[ $current != "$expected" ]]; then
+    printf 'companion-link: not typed: another window is in front\n' >&2
+    exit "$other_window_status"
+  fi
+}
+
+# Run a desktop program while watching the input. It is stopped when the
+# input ends (or anything more arrives) before it finishes, or when it takes
+# longer than LIMIT seconds; a program that does not stop within two seconds
+# of SIGTERM is killed. Its output goes straight to the answer. Background
+# commands read /dev/null unless told otherwise, hence the explicit
+# descriptor, which only the watcher gets.
+run_watched() {
+  local limit=$1
+  shift
+
+  # The input may already have ended (the server cancelled, for example
+  # while the window was being checked): then nothing is started at all.
+  # `read -t 0` reads nothing; it only says whether input or its end is
+  # waiting.
+  if read -r -t 0; then
+    printf 'companion-link: stopped: the server went away\n' >&2
+    exit "$stopped_status"
+  fi
+
+  # In a session and process group of its own (setsid execs the program in
+  # place, so its process number is the group's): stopping the group also
+  # stops anything the program started, for example a wrapper's child.
+  setsid "$@" </dev/null &
+  local program=$!
+  exec 3<&0
+  head -c 1 <&3 >/dev/null &
+  local watcher=$!
+  exec 3<&-
+  sleep "$limit" &
+  local timer=$!
+
+  local finished=''
+  wait -n -p finished "$program" "$watcher" "$timer"
+  local status=$?
+
+  if [[ $finished == "$program" ]]; then
+    # Anything the program left running in its group goes with it.
+    kill -KILL -- "-$program" 2>/dev/null
+    kill "$watcher" "$timer" 2>/dev/null
+    wait "$watcher" "$timer" 2>/dev/null
+    finish "$status"
+  fi
+
+  # The input ended or the time ran out: stop the program and its whole
+  # group, for sure. The program itself is signalled too: cancellation can
+  # come before setsid has made its group.
+  kill -TERM -- "-$program" "$program" 2>/dev/null
+  local tries=0
+  while { kill -0 -- "-$program" || kill -0 "$program"; } 2>/dev/null && ((tries < 20)); do
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  kill -KILL -- "-$program" "$program" 2>/dev/null
+  wait "$program" 2>/dev/null
+  kill "$watcher" "$timer" 2>/dev/null
+  wait "$watcher" "$timer" 2>/dev/null
+
+  if [[ $finished == "$timer" ]]; then
+    printf 'companion-link: the program did not finish in time\n' >&2
+    exit 124
+  fi
+  printf 'companion-link: stopped: the server went away\n' >&2
+  exit "$stopped_status"
+}
+
+if [[ $request == hold ]]; then
+  printf 'companion-link ready\n'
+  # Reads until the server's end of the connection closes. No output.
+  cat >/dev/null
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# The graphical session's variables. sshd starts this script outside the
+# desktop session, so they are found here: first in the user's systemd
+# environment (where Hyprland sessions started by uwsm or with
+# `dbus-update-activation-environment --systemd` put them), otherwise the
+# Hyprland instance by its socket when there is exactly one. The display is
+# always the one the instance's lock file names (below). Each value must
+# match a strict pattern; values inherited from sshd are not trusted.
+
+unset WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS
+
+if [[ -z ${XDG_RUNTIME_DIR-} || ! -d ${XDG_RUNTIME_DIR-} || ! -O ${XDG_RUNTIME_DIR-} ]]; then
+  XDG_RUNTIME_DIR=/run/user/$(id -u)
+fi
+if [[ ! -d $XDG_RUNTIME_DIR || ! -O $XDG_RUNTIME_DIR ]]; then
+  no_session "no runtime directory of this user"
+fi
+export XDG_RUNTIME_DIR
+
+readonly value_pattern='^[A-Za-z0-9_.:/=,+-]{1,200}$'
+
+# Read KEY=VALUE lines; take only the three names, only with plain values.
+if command -v systemctl >/dev/null 2>&1; then
+  while IFS= read -r line; do
+    name=${line%%=*}
+    value=${line#*=}
+    case "$name" in
+      WAYLAND_DISPLAY | HYPRLAND_INSTANCE_SIGNATURE | DBUS_SESSION_BUS_ADDRESS) ;;
+      *) continue ;;
+    esac
+    if [[ $value =~ $value_pattern ]]; then
+      printf -v "$name" '%s' "$value"
+    fi
+  done < <(timeout -k 1 3 systemctl --user show-environment 2>/dev/null)
+fi
+
+# Otherwise the Hyprland instance by its socket, when there is exactly one.
+shopt -s nullglob
+if [[ -z ${HYPRLAND_INSTANCE_SIGNATURE-} ]]; then
+  found=()
+  for path in "$XDG_RUNTIME_DIR"/hypr/*/.socket.sock; do
+    if [[ -S $path ]]; then
+      signature=${path%/.socket.sock}
+      found+=("${signature##*/}")
+    fi
+  done
+  if ((${#found[@]} == 1)); then
+    HYPRLAND_INSTANCE_SIGNATURE=${found[0]}
+  fi
+fi
+if [[ -z ${DBUS_SESSION_BUS_ADDRESS-} && -S $XDG_RUNTIME_DIR/bus ]]; then
+  DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+fi
+shopt -u nullglob
+
+# The instance signature names a directory: letters, digits, _ and - only.
+if [[ -z ${HYPRLAND_INSTANCE_SIGNATURE-} || ! $HYPRLAND_INSTANCE_SIGNATURE =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
+  no_session "HYPRLAND_INSTANCE_SIGNATURE not found"
+fi
+
+# The display must belong to that Hyprland instance: the window is checked
+# through the one and the keys are typed through the other. Hyprland writes
+# its display into its instance's lock file (its process number on the
+# first line, the display on the second); that file decides. Without it
+# there is no proof that the two are one session, and nothing runs.
+lock=$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hyprland.lock
+paired=''
+if [[ -f $lock ]]; then
+  { IFS= read -r _ && IFS= read -r paired; } <"$lock" || true
+fi
+if [[ ! $paired =~ ^wayland-[0-9]{1,6}$ ]]; then
+  no_session "cannot tell which display belongs to the Hyprland instance"
+fi
+if [[ -n ${WAYLAND_DISPLAY-} && $WAYLAND_DISPLAY != "$paired" ]]; then
+  no_session "WAYLAND_DISPLAY does not belong to the Hyprland instance"
+fi
+WAYLAND_DISPLAY=$paired
+
+for name in WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE; do
+  if [[ -z ${!name-} || ! ${!name} =~ $value_pattern ]]; then
+    no_session "$name not found"
+  fi
+done
+export WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
+if [[ -n ${DBUS_SESSION_BUS_ADDRESS-} ]]; then
+  export DBUS_SESSION_BUS_ADDRESS
+fi
+
+# ---------------------------------------------------------------------------
+# The requests.
+
+readonly window_pattern='^0x[0-9a-fA-F]{1,16}$'
+
+case "$request" in
+  activewindow)
+    run_watched "$query_seconds" hyprctl -j activewindow
+    ;;
+
+  monitors)
+    run_watched "$query_seconds" hyprctl -j monitors
+    ;;
+
+  screenshot)
+    # One line of five numbers: a scale in (0, 1] and a rectangle of at
+    # most 16384 pixels a side, whose image is at most 1280 pixels a side
+    # after scaling (as Companion takes it).
+    read_line line 64 "screenshot rectangle"
+    pattern='^(1|0\.[0-9]{0,19}[1-9]) (-?[0-9]{1,5}) (-?[0-9]{1,5}) ([1-9][0-9]{0,4}) ([1-9][0-9]{0,4})$'
+    if [[ ! $line =~ $pattern ]]; then
+      refuse "invalid screenshot rectangle"
+    fi
+    scale=${BASH_REMATCH[1]}
+    x=${BASH_REMATCH[2]}
+    y=${BASH_REMATCH[3]}
+    width=${BASH_REMATCH[4]}
+    height=${BASH_REMATCH[5]}
+    if ((width > 16384 || height > 16384)); then
+      refuse "invalid screenshot rectangle"
+    fi
+    longest=$((width > height ? width : height))
+    if ! awk -v scale="$scale" -v longest="$longest" 'BEGIN { exit !(scale * longest <= 1280.5) }'; then
+      refuse "invalid screenshot rectangle"
+    fi
+    run_watched "$query_seconds" grim -t png -s "$scale" -g "$x,$y ${width}x$height" -
+    ;;
+
+  key-return)
+    read_line window 18 "window"
+    if [[ ! $window =~ $window_pattern ]]; then
+      refuse "invalid window"
+    fi
+    check_window_in_front "$window"
+    run_watched "$return_seconds" wtype -k Return
+    ;;
+
+  type)
+    read_line window 18 "window"
+    if [[ ! $window =~ $window_pattern ]]; then
+      refuse "invalid window"
+    fi
+
+    # The byte count on its own line, then exactly that many bytes.
+    read_line header 6 "text length"
+    if [[ ! $header =~ ^(0|[1-9][0-9]{0,5})$ ]] || ((header > maximum_text_bytes)); then
+      refuse "invalid text length"
+    fi
+
+    # Command substitution drops trailing newlines; the dot keeps them, so
+    # the length check below sees every byte. A NUL byte cannot be kept in
+    # a variable, makes the text shorter than announced and is refused.
+    text=$(timeout 10 head -c "$header"; printf .)
+    text=${text%.}
+    if ((${#text} != header)); then
+      refuse "the text is incomplete or holds a NUL byte"
+    fi
+    # Control characters: C0 and DEL as bytes, C1 (U+0080 to U+009F) as
+    # their UTF-8 form, the bytes C2 80 to C2 9F.
+    if [[ $text == *[[:cntrl:]]* || $text == *$'\xc2'[$'\x80'-$'\x9f']* ]]; then
+      refuse "the text holds a control character"
+    fi
+    # Strict UTF-8: converting to UTF-16 also refuses surrogates and code
+    # points above U+10FFFF, which a UTF-8 to UTF-8 check lets through.
+    if ! printf '%s' "$text" | iconv -f UTF-8 -t UTF-16LE >/dev/null 2>&1; then
+      refuse "the text is not valid UTF-8"
+    fi
+
+    # wtype reads its text under a UTF-8 locale. Without one on this
+    # computer, only ASCII text can be typed.
+    locale_name=$(utf8_locale)
+    if [[ -z $locale_name ]]; then
+      if [[ $text == *[$'\x80'-$'\xff']* ]]; then
+        printf 'companion-link: not typed: this computer has no UTF-8 locale (install one, for example C.UTF-8) for text beyond ASCII\n' >&2
+        exit "$other_window_status"
+      fi
+      locale_name=C
+    fi
+
+    # Typing takes about 5 ms a character; allow four times that.
+    check_window_in_front "$window"
+    run_watched "$((query_seconds + header / 50))" env LC_ALL="$locale_name" wtype -d 1 -- "$text"
+    ;;
+esac
+
+refuse "unknown request"

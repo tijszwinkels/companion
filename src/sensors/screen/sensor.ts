@@ -3,6 +3,20 @@ import type { InspectableModule } from '../../core/module.ts';
 import { captureActiveWindow, type RunCommand } from './capture.ts';
 import { command } from '../../system/command.ts';
 
+/**
+ * A screen sensor that has no screen to capture right now: the frame goes on
+ * without a screenshot, exactly as without a desktop (see `SensorFrame`),
+ * instead of failing. Only the linked desktop's sensor throws it (its link is
+ * down, see linked-sensor.ts); a local desktop never does, so its failed
+ * captures fail the frame as before.
+ */
+export class ScreenUnavailableError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = 'ScreenUnavailableError';
+  }
+}
+
 /** The named screen dependency used by the pipeline, including test sensors. */
 export interface ScreenSensor extends InspectableModule {
   capture(

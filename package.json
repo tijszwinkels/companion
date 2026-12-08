@@ -38,6 +38,8 @@
     "remote": "tsx src/remote/cli.ts",
     "test:mobile": "tsx --test test/mobile/*.test.ts",
     "mobile:demo": "tsx integrations/mobile/demo.ts",
+    "linked-desktop:demo": "tsx integrations/linked-desktop/demo.ts",
+    "linked-desktop:measure": "tsx integrations/linked-desktop/measure.ts",
     "shell:build": "tsx integrations/shell/build.ts",
     "shell:demo": "tsx integrations/shell/demo.ts",
     "test:shell": "tsx integrations/shell/build.ts && tsx --test test/shell/*.test.ts",
