@@ -64,6 +64,9 @@ const commandTimeoutMilliseconds = 10_000;
 /** The longest side of a screenshot through the link (the device's bound). */
 const maximumScreenshotSide = 1280;
 
+/** The second, smaller scale of a screenshot whose PNG is too large. */
+const smallerScaleFactor = 0.6;
+
 /** The longest text one call types (the listener's bound, agent-requests.ts). */
 const maximumTextLength = 4000;
 
@@ -484,10 +487,33 @@ async function linkedScreenshot(
   const [width, height] = window.size as [number, number];
 
   // The device takes at most 1280 pixels a side after scaling. The scale is
-  // written as capture.ts writes it (String of a number in (0, 1]).
+  // written as capture.ts writes it (String of a number in (0, 1]). A
+  // detailed window (a photo) can still give a PNG above the size limits:
+  // then it is taken once more at a smaller scale, inside the same identity
+  // bracket, as the local tool falls back to a JPEG.
   const longest = Math.max(width, height);
-  const scale = Math.min(1, maximumScreenshotSide / longest);
-  const image = await call({ request: 'screenshot', scale: String(scale), region }, signal);
+  const firstScale = Math.min(1, maximumScreenshotSide / longest);
+  let scale = firstScale;
+  let image: Buffer | undefined;
+  for (const attempt of [firstScale, firstScale * smallerScaleFactor]) {
+    scale = attempt;
+    try {
+      image = await call({ request: 'screenshot', scale: String(scale), region }, signal);
+    } catch (error) {
+      if (error instanceof LinkedDesktopCallError && /answer is too long/.test(error.message)) {
+        image = undefined;
+        continue;
+      }
+      throw error;
+    }
+    if (image.length <= maximumImageBytes) {
+      break;
+    }
+    image = undefined;
+  }
+  if (image === undefined) {
+    throw Error('Screenshot exceeds the 3.75 MiB image limit, even at a smaller scale.');
+  }
 
   if (!image.subarray(0, pngSignature.length).equals(pngSignature)) {
     throw Error('Capture did not produce a PNG.');
@@ -496,10 +522,6 @@ async function linkedScreenshot(
   const after = await readActiveWindow(run, signal, commandTimeoutMilliseconds);
   if (after.address !== window.address || windowRegion(after) !== region) {
     throw Error('Active window changed during capture; retry with the target window focused.');
-  }
-
-  if (image.length > maximumImageBytes) {
-    throw Error('Screenshot exceeds the 3.75 MiB image limit.');
   }
 
   const description = {

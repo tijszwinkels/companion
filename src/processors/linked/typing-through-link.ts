@@ -146,7 +146,9 @@ export class TypingThroughLink implements UserSensorProcessor {
       // typed. Skipped, with the switch named in Activity and the log.
       const refusal = switchedOffRefusal(error);
       if (refusal !== undefined && !keyboardRequestDone && !signal.aborted) {
-        this.log('skipped', `Not typed: ${refusal.reason}`, frame.id);
+        // The label says which switch; the log keeps the device's own words
+        // (for example why it cannot tell).
+        this.log('skipped', `Not typed: ${refusal.reason} (${refusal.detail})`, frame.id);
         this.activity.intentRecognized?.(frame.id, refusal.intent);
         this.activity.outcome?.(frame.id, 'skipped');
         return;

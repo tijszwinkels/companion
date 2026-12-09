@@ -148,7 +148,9 @@ emptied when you log out and when the computer restarts: then everything is
 off again. They also name the graphical login (the Hyprland instance) they
 were set in, so they are off in a later login even when the runtime
 directory outlived the earlier one (another login of yours kept it, or
-lingering). A missing file means off. A file that cannot be read or
+lingering), and the server's key they were set for, so a new key put under
+the same name starts switched off. `deny` without a name also switches off
+what is stored for a server whose key line you removed. A missing file means off. A file that cannot be read or
 understood means the request is refused ("cannot tell").
 
 The `companion-link` command (installed beside the entry script) is the only
@@ -363,7 +365,9 @@ typing, keys and clicks.
   stop a request that is already running (a long text being typed); the
   next request is refused.
 - **Screenshots for agents are at most 1280 pixels a side.** A larger
-  window comes back scaled down; small text may then be hard to read.
+  window comes back scaled down; small text may then be hard to read. A
+  very detailed window (a photo) whose image is still too large is taken
+  once more at 60 % of that.
 - **Each tool call is one or more requests over SSH**, each about 60–90 ms
   more than locally on loopback, plus the network's round trip. A
   screenshot is three requests.

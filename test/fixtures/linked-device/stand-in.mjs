@@ -30,6 +30,8 @@
 //   dispatchReply  what `hyprctl dispatch …` prints (default "ok")
 //   pointerOffset  [dx, dy] added where a cursor move lands (a pointer that
 //                does not end up where it was sent)
+//   largePngAboveScale  grim adds 5 MiB to the PNG when its scale is above
+//                this (a detailed window whose image is too large)
 //
 // `hyprctl dispatch` understands the two Lua forms the entry script sends:
 // `hl.dsp.focus({ window = "address:0x…" })` makes that window of `clients`
@@ -252,7 +254,12 @@ if (program === 'systemctl') {
   const geometry = /(\d+)x(\d+)$/.exec(args[args.indexOf('-g') + 1]);
   const width = Math.max(1, Math.round(Number(geometry[1]) * scale));
   const height = Math.max(1, Math.round(Number(geometry[2]) * scale));
-  process.stdout.write(png(width, height));
+  const image = png(width, height);
+  if (settings.largePngAboveScale !== undefined && scale > settings.largePngAboveScale) {
+    process.stdout.write(Buffer.concat([image, Buffer.alloc(5 * 1024 * 1024, 7)]));
+  } else {
+    process.stdout.write(image);
+  }
 } else if (program === 'wtype' && args.length === 2 && args[0] === '-k' && args[1] === 'Return') {
   appendFileSync(join(directory, 'typed.txt'), '⏎');
 } else if (program === 'wtype' && (args[0] === '-k' || args[0] === '-M')) {

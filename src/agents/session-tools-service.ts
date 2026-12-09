@@ -220,6 +220,13 @@ export const maximumDesktopReceiptsPerTurn = 1000;
 export const maximumConcurrentDesktopCalls = 4;
 
 /**
+ * How long a linked-desktop connection may stay silent (no byte written or
+ * read) before it is destroyed: longer than the longest link request
+ * (typing 4000 characters: 50 seconds), so only a stalled caller is cut.
+ */
+const desktopResponseIdleMs = 90_000;
+
+/**
  * Local authenticated endpoint for Pi's session lifecycle tools. Each agent turn
  * receives a random bearer token that expires with the turn. The endpoint only
  * accepts Companion session IDs, never file paths, and never exposes transcripts
@@ -421,11 +428,18 @@ export class SessionToolService {
     this.assertLive(lease);
 
     // The linked desktop's calls are bounded by the caller too: when the
-    // bridge gives up, the request on the device is stopped.
+    // bridge gives up, the request on the device is stopped. The response
+    // (up to a few MiB of screenshot) is bounded as well: destroyed when the
+    // turn ends or when the connection stalls for `desktopResponseIdleMs`,
+    // so a caller that stops reading holds nothing for long.
     if (command.method === 'linked-desktop') {
       const callerGone = new AbortController();
       response.once('close', () => callerGone.abort());
-      this.reply(response, await this.linkedDesktop(lease, command, callerGone.signal));
+      const endWithTurn = () => response.destroy();
+      lease.signal.addEventListener('abort', endWithTurn, { once: true });
+      response.once('close', () => lease.signal.removeEventListener('abort', endWithTurn));
+      response.setTimeout(desktopResponseIdleMs, () => response.destroy());
+      this.reply(response, await this.linkedDesktop(lease, command, callerGone.signal, response));
       return;
     }
     this.reply(response, await this.dispatch(lease, command));
@@ -443,6 +457,7 @@ export class SessionToolService {
     lease: Lease,
     command: Record<string, unknown>,
     callerGone: AbortSignal,
+    response: ServerResponse,
   ): Promise<ToolReply> {
     const host = this.host;
     if (!lease.linkedDesktop || !host.linkedDesktop || host.linkedDesktopAvailable?.() !== true) {
@@ -489,8 +504,17 @@ export class SessionToolService {
       };
     }
 
+    // The slot is held until the answer has left (or the connection is
+    // gone), not only until the device answered. A caller already gone gets
+    // nothing started (its 'close' has passed).
+    if (callerGone.aborted) {
+      throw new SessionToolError('expired', 'The caller went away; nothing was done', 409);
+    }
     const signal = AbortSignal.any([lease.signal, callerGone]);
     this.desktopCallsRunning += 1;
+    response.once('close', () => {
+      this.desktopCallsRunning -= 1;
+    });
     const reply = host
       .linkedDesktop(command, signal)
       .then((answer): ToolReply => {
@@ -513,9 +537,6 @@ export class SessionToolService {
           };
         }
         throw error;
-      })
-      .finally(() => {
-        this.desktopCallsRunning -= 1;
       });
 
     if (receiptKey !== undefined) {

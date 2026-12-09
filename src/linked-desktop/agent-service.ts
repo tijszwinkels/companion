@@ -52,6 +52,10 @@ export type AgentDesktopReply =
  * already names the command for this link ("companion-link NAME allow …");
  * the advice says who has to run it and that retrying does not help.
  */
+const cannotTellAdvice =
+  ' The linked device cannot tell whether access is allowed (its reason is above): the user has to fix that on their own computer (see the linked desktop guide; companion-link deny all rewrites damaged switches). ' +
+  'Tell the user; do not retry until they say it is fixed.';
+
 const switchAdvice =
   ' Only the user can switch it on, on their own computer (the linked device), with the command named above (15m may also be 1h, 8h or session). ' +
   'Tell the user; do not retry until they say it is on.';
@@ -84,20 +88,22 @@ export async function serveAgentDesktopRequest(
       // lost: its answer, not necessarily the action, was lost.
       const sent = error.request !== undefined;
       const unknownOutcome = sent && !screenRequestWords.has(request.word);
-      const message =
-        `Not done: ${error.message}.` +
-        (unknownOutcome
-          ? ' The link was lost during the request, so it may or may not have happened: take a fresh screenshot before anything else.'
-          : '') +
-        ' Do not retry in a loop.';
+      const message = unknownOutcome
+        ? `Delivery unconfirmed: ${error.message}. The link was lost during the request, so it may or may not have happened: take a fresh screenshot before anything else. Do not retry in a loop.`
+        : `Not done: ${error.message}. Do not retry in a loop.`;
       return { ok: false, code: 'not-connected', message, httpStatus: 503 };
     }
     if (error instanceof LinkedDeviceError) {
       if (error.switchedOff) {
+        // A switch that is off names its command; "cannot tell" (a key
+        // without a link name, a damaged switch file) names what is wrong.
+        const advice = /switched off on this computer/.test(error.message)
+          ? switchAdvice
+          : cannotTellAdvice;
         return {
           ok: false,
           code: 'switched-off',
-          message: error.message + '.' + switchAdvice,
+          message: error.message + '.' + advice,
           httpStatus: 403,
         };
       }

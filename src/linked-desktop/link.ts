@@ -506,7 +506,8 @@ export class DesktopLink extends EventEmitter {
           return;
         }
         output += text;
-        const lines = output.split('\n');
+        // Only whole lines: the last part may still be arriving.
+        const lines = output.split('\n').slice(0, -1);
         if (lines.includes(readyLine)) {
           ready = true;
           clearTimeout(readyTimer);

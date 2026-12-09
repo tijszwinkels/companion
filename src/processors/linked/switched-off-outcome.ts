@@ -29,6 +29,8 @@ export const screenSwitchedOffIntent = 'TYPING_SCREEN_SWITCHED_OFF';
 export interface SwitchedOffRefusal {
   intent: string;
   reason: string;
+  /** The device's own message. */
+  detail: string;
 }
 
 /**
@@ -49,10 +51,11 @@ export function switchedOffRefusal(error: unknown): SwitchedOffRefusal | undefin
 
   // The device's focus check (activewindow) looks at the screen; typing
   // and Return act.
+  const detail = deviceError.message;
   if (deviceError.request === 'activewindow') {
-    return { intent: screenSwitchedOffIntent, reason: screenSwitchedOff };
+    return { intent: screenSwitchedOffIntent, reason: screenSwitchedOff, detail };
   }
-  return { intent: inputSwitchedOffIntent, reason: inputSwitchedOff };
+  return { intent: inputSwitchedOffIntent, reason: inputSwitchedOff, detail };
 }
 
 /** One of the two label-only processors. */

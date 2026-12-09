@@ -307,6 +307,24 @@ test('each tool × the switches: carried out only as far as the device allows', 
   assert.equal(large.ok, true, large.text);
   assert.equal(JSON.parse(large.text).image_scale, 0.5);
 
+  // Too many bytes even at 1280 pixels (a photo): taken once more, smaller.
+  await rig.control({
+    largePngAboveScale: 0.4,
+    window: {
+      address: window,
+      mapped: true,
+      at: [0, 0],
+      size: [2560, 1440],
+      class: 'stand-in-browser',
+      title: 'big',
+      pid: 4242,
+    },
+  });
+  const detailed = await call(byName, 'screenshot_active_window', {});
+  assert.equal(detailed.ok, true, detailed.text);
+  assert.equal(JSON.parse(detailed.text).image_scale, 0.3);
+  assert.equal(detailed.images, 1);
+
   // The same acting call delivered twice (the same tool-use ID): done once.
   await rig.control({});
   const typedBefore = await rig.typed();

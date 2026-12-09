@@ -485,6 +485,10 @@ export XDG_RUNTIME_DIR
 
 readonly link_name_pattern='^[a-z0-9][a-z0-9-]{0,31}$'
 
+# A key line's last three fields: TYPE BASE64 companion-link:NAME (groups 2,
+# 3 and 4), separated by blanks, the comment last.
+readonly key_line_pattern='(^|[[:space:]])([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+companion-link:([^[:space:]]*)[[:space:]]*$'
+
 # Refuse because a switch is off, or cannot be told. Nothing ran.
 switched_off() {
   printf 'companion-link: %s\n' "$1" >&2
@@ -540,10 +544,10 @@ identify_link() {
     cannot_tell "no key file $keys_file"
   fi
 
-  # The key line ends with " TYPE BASE64 companion-link:NAME". A line that
-  # starts with "#" is a comment, not a key. The marker is a literal string
-  # (quoted in the pattern), so nothing in it is a pattern character.
-  local marker=" $key companion-link:"
+  # The key line ends with three fields separated by blanks: TYPE, BASE64
+  # and the comment "companion-link:NAME" (companion-link reads the lines
+  # the same way). A line that starts with "#" is a comment, not a key. The
+  # key's fields are compared as plain strings.
   local line
   local name
   local found=''
@@ -551,10 +555,13 @@ identify_link() {
   # `|| [[ -n $line ]]`: a last line without a newline counts too.
   while { IFS= read -r line || [[ -n $line ]]; } && ((lines < 1000)); do
     lines=$((lines + 1))
-    if [[ $line =~ ^[[:space:]]*# || $line != *"$marker"* ]]; then
+    if [[ $line =~ ^[[:space:]]*# || ! $line =~ $key_line_pattern ]]; then
       continue
     fi
-    name=${line##*"$marker"}
+    if [[ "${BASH_REMATCH[2]} ${BASH_REMATCH[3]}" != "$key" ]]; then
+      continue
+    fi
+    name=${BASH_REMATCH[4]}
     if [[ ! $name =~ $link_name_pattern ]]; then
       cannot_tell "the key's line does not end with companion-link:NAME"
     fi
@@ -567,18 +574,22 @@ identify_link() {
     cannot_tell "the key's line has no companion-link:NAME comment"
   fi
   link_name=$found
+  link_key=$key
 }
 
 # Whether the switch this request needs is on now for link_name. Reads the
-# link's switch file, exactly three lines as `companion-link` writes them:
+# link's switch file, exactly four lines as `companion-link` writes them:
 #   screen on|off
 #   input off|session|until SECONDS-SINCE-1970
 #   hyprland SIGNATURE
+#   key TYPE BASE64
 # A missing file or directory means off. The clock is compared here, at
 # every request: an end time that has passed means off. The last line names
 # the Hyprland instance (the graphical login) in which the switches were
 # set: switches of an earlier login are off, even when the runtime
 # directory outlived it (another login of the same user, or lingering).
+# The last line names the server's key the switches were set for: a key
+# that replaced it under the same name does not inherit them.
 # Needs HYPRLAND_INSTANCE_SIGNATURE, so it runs after the session lookup.
 check_switch() {
   if [[ -z $needed_switch ]]; then
@@ -592,7 +603,9 @@ check_switch() {
     if [[ ! -e $place && ! -L $place ]]; then
       refuse_switched_off
     fi
-    if [[ -L $place || ! -d $place || ! -O $place ]]; then
+    # Searchable and readable too: otherwise a missing file would only
+    # mean that it cannot be seen.
+    if [[ -L $place || ! -d $place || ! -O $place || ! -x $place || ! -r $place ]]; then
       cannot_tell "$place is not a directory of this user"
     fi
   done
@@ -605,14 +618,14 @@ check_switch() {
 
   # The whole file in one read of one open file (a change by
   # companion-link replaces the file, so a second open could see another
-  # version). `read -d '' -n 300` stops at a NUL byte, after 300 bytes
+  # version). `read -d '' -n 10000` stops at a NUL byte, after 10000 bytes
   # (LC_ALL=C), or at the end of the file, and only the end makes it fail:
   # success means a NUL byte or a file too long to be a switch file.
   local text=''
-  if IFS= read -r -d '' -n 300 text <"$file"; then
+  if IFS= read -r -d '' -n 10000 text <"$file"; then
     cannot_tell "the switch file is not understood"
   fi
-  local pattern=$'^screen (on|off)\ninput (off|session|until ([1-9][0-9]{0,11}))\nhyprland ([A-Za-z0-9_-]+)\n$'
+  local pattern=$'^screen (on|off)\ninput (off|session|until ([1-9][0-9]{0,11}))\nhyprland ([A-Za-z0-9_-]+)\nkey ([a-z0-9@.-]+ [A-Za-z0-9+/=]+)\n$'
   if [[ ! $text =~ $pattern ]]; then
     cannot_tell "the switch file is not understood"
   fi
@@ -620,9 +633,10 @@ check_switch() {
   local input=${BASH_REMATCH[2]}
   local until=${BASH_REMATCH[3]}
   local instance=${BASH_REMATCH[4]}
+  local stored_key=${BASH_REMATCH[5]}
 
-  # Set in another graphical login: off.
-  if [[ $instance != "$HYPRLAND_INSTANCE_SIGNATURE" ]]; then
+  # Set in another graphical login, or for another key: off.
+  if [[ $instance != "$HYPRLAND_INSTANCE_SIGNATURE" || $stored_key != "$link_key" ]]; then
     refuse_switched_off
   fi
 
@@ -647,6 +661,7 @@ check_switch() {
 # Which server asks is known before anything else: a request from a key
 # that names no link is refused before the session is even looked up.
 link_name=''
+link_key=''
 if [[ -n $needed_switch ]]; then
   identify_link
 fi

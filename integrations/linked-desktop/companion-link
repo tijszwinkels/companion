@@ -53,6 +53,9 @@ export LC_ALL=C
 
 readonly usage_status=64
 readonly link_name_pattern='^[a-z0-9][a-z0-9-]{0,31}$'
+# A key line's last three fields, as the entry script reads them: TYPE
+# BASE64 companion-link:NAME (groups 2, 3 and 4), separated by blanks.
+readonly key_line_pattern='(^|[[:space:]])([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+companion-link:([^[:space:]]*)[[:space:]]*$'
 readonly keys_file=${COMPANION_LINK_KEYS:-$HOME/.ssh/companion-link_authorized_keys}
 
 # The Hyprland instance of this desktop session, when this runs in it.
@@ -95,20 +98,25 @@ fail() {
 # never keeps the other links from being switched off.
 
 links=()
+# The key of each link, "TYPE BASE64"; "several" when two key lines share
+# the name (such a link cannot be switched on: its switches name one key).
+declare -A link_keys=()
 read_links() {
   if [[ ! -f $keys_file ]]; then
     fail "no key file $keys_file (see README.md, Installation)"
   fi
   local line
   local name
+  local key
   local known=' '
   # `|| [[ -n $line ]]`: a last line without a newline counts too.
   while IFS= read -r line || [[ -n $line ]]; do
     if [[ $line =~ ^[[:space:]]*# ]]; then
       continue
     fi
-    if [[ $line =~ [[:space:]]companion-link:([^[:space:]]*)$ ]]; then
-      name=${BASH_REMATCH[1]}
+    if [[ $line =~ $key_line_pattern ]]; then
+      name=${BASH_REMATCH[4]}
+      key="${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
       if [[ ! $name =~ $link_name_pattern ]] || reserved_name "$name"; then
         printf 'companion-link: ignored: the key file names an invalid link, companion-link:%s\n' "${name:0:40}" >&2
         continue
@@ -116,6 +124,9 @@ read_links() {
       if [[ $known != *" $name "* ]]; then
         links+=("$name")
         known+="$name "
+        link_keys[$name]=$key
+      elif [[ ${link_keys[$name]} != "$key" ]]; then
+        link_keys[$name]=several
       fi
     fi
   done <"$keys_file"
@@ -216,6 +227,18 @@ fi
 directory=$runtime/companion-link
 permissions=$directory/permissions
 
+# `deny` without a name also reaches switches stored for links that are no
+# longer in the key file (a server removed during this login), so that none
+# comes back to life when its key line returns.
+if [[ $verb == deny && -z $name && -d $permissions && -O $permissions ]]; then
+  for path in "$permissions"/*; do
+    stored=${path##*/}
+    if [[ -f $path && $stored =~ $link_name_pattern && " ${targets[*]} " != *" $stored "* ]]; then
+      targets+=("$stored")
+    fi
+  done
+fi
+
 # ---------------------------------------------------------------------------
 # One link's switches. read_switches sets screen (on|off), input (off|
 # session|until) and until (seconds since 1970, for "until"), or problem
@@ -236,13 +259,19 @@ read_switches() {
   stored_input=''
   stored_until=''
   stored_instance=''
+  stored_key=''
   if [[ ! -e $directory && ! -L $directory ]] || [[ ! -e $permissions && ! -L $permissions ]]; then
     return
   fi
-  if [[ -L $directory || ! -d $directory || ! -O $directory || -L $permissions || ! -d $permissions || ! -O $permissions ]]; then
-    problem="$permissions is not a directory of this user"
-    return
-  fi
+  # Searchable and readable too: otherwise a missing file would only mean
+  # that it cannot be seen.
+  local place
+  for place in "$directory" "$permissions"; do
+    if [[ -L $place || ! -d $place || ! -O $place || ! -x $place || ! -r $place ]]; then
+      problem="$place is not a directory of this user"
+      return
+    fi
+  done
   if [[ ! -e $file && ! -L $file ]]; then
     return
   fi
@@ -252,19 +281,20 @@ read_switches() {
   fi
 
   # One read of one open file, as the entry script reads it: it fails
-  # only at the end of the file; success means a NUL byte or more than 300
-  # bytes, and the file is not understood.
+  # only at the end of the file; success means a NUL byte or more than
+  # 10000 bytes, and the file is not understood.
   local text=''
-  if IFS= read -r -d '' -n 300 text <"$file"; then
+  if IFS= read -r -d '' -n 10000 text <"$file"; then
     problem="the switch file is not understood"
     return
   fi
-  local pattern=$'^screen (on|off)\ninput (off|session|until ([1-9][0-9]{0,11}))\nhyprland ([A-Za-z0-9_-]+)\n$'
+  local pattern=$'^screen (on|off)\ninput (off|session|until ([1-9][0-9]{0,11}))\nhyprland ([A-Za-z0-9_-]+)\nkey ([a-z0-9@.-]+ [A-Za-z0-9+/=]+)\n$'
   if [[ ! $text =~ $pattern ]]; then
     problem="the switch file is not understood"
     return
   fi
   stored_instance=${BASH_REMATCH[4]}
+  stored_key=${BASH_REMATCH[5]}
   screen=${BASH_REMATCH[1]}
   input=${BASH_REMATCH[2]%% *}
   until=${BASH_REMATCH[3]}
@@ -277,7 +307,8 @@ read_switches() {
     problem="run companion-link in your desktop session to see its switches"
     return
   fi
-  if [[ $stored_instance != "$instance" ]]; then
+  # Another login, or a key that is not this link's key now: off.
+  if [[ $stored_instance != "$instance" || $stored_key != "${link_keys[$1]-}" ]]; then
     screen=off
     input=off
     until=''
@@ -334,9 +365,13 @@ fi
 # A change: make the directories (this user's only), take the lock, read
 # the link's switches, change one of them, and write the file in one step.
 
-# Switching on belongs to the desktop session the person sits at.
+# Switching on belongs to the desktop session the person sits at, and to
+# one server's key.
 if [[ $verb == allow && -z $instance ]]; then
   fail "allow must run inside your desktop session (HYPRLAND_INSTANCE_SIGNATURE is not set)"
+fi
+if [[ $verb == allow && ${link_keys[${targets[0]}]-} == several ]]; then
+  fail "two keys are named ${targets[0]}: give each server its own name"
 fi
 
 for place in "$directory" "$permissions"; do
@@ -370,11 +405,18 @@ for link in "${targets[@]}"; do
   # switch that is not denied. Switches that cannot be told are rewritten
   # from "off": a change only ever starts from the safe state.
   write_instance=${instance:-unknown}
+  # The key the switches are for: the link's key now ("none" for a link no
+  # longer in the key file, or one whose name two keys share: off anyway).
+  write_key=${link_keys[$link]-none none}
+  if [[ $write_key == several ]]; then
+    write_key='none none'
+  fi
   if [[ -n $stored_valid ]]; then
     screen=$stored_screen
     input=$stored_input
     until=$stored_until
     write_instance=$stored_instance
+    write_key=$stored_key
   elif [[ -n $problem ]]; then
     screen=off
     input=off
@@ -421,7 +463,7 @@ for link in "${targets[@]}"; do
     failed+=("$link")
     continue
   }
-  if ! printf 'screen %s\ninput %s\nhyprland %s\n' "$screen" "$input_value" "$write_instance" >"$draft" ||
+  if ! printf 'screen %s\ninput %s\nhyprland %s\nkey %s\n' "$screen" "$input_value" "$write_instance" "$write_key" >"$draft" ||
     ! mv -f -T -- "$draft" "$permissions/$link"; then
     rm -f -- "$draft"
     failed+=("$link")
