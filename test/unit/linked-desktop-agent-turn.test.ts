@@ -134,7 +134,7 @@ test('linked desktop: the switches decide, for speech and for an agent turn', as
   ]) {
     assert.equal(tools.get(name)!.isError, true, name);
     assert.match(tools.get(name)!.text, /input is switched off on this computer/, name);
-    assert.match(tools.get(name)!.text, /companion-link allow/, name);
+    assert.match(tools.get(name)!.text, /companion-link test allow/, name);
   }
 
   // The link down: every tool says so.

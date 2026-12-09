@@ -16,8 +16,9 @@
 # program. Nothing from the request or the input is ever evaluated by a
 # shell, used as a program name or word-split.
 #
-#   hold          answer "companion-link ready", then wait for the end of
-#                 input (keeps the server's shared connection open)
+#   hold          answer "companion-link ready with switches", then wait for
+#                 the end of input (keeps the server's shared connection
+#                 open)
 #
 # Requests that look at the screen (need the `screen` switch):
 #   activewindow  hyprctl -j activewindow
@@ -444,7 +445,9 @@ run_watched() {
 }
 
 if [[ $request == hold ]]; then
-  printf 'companion-link ready\n'
+  # "with switches": the listener uses only an entry script that enforces
+  # them (an earlier one answers "companion-link ready" and is refused).
+  printf 'companion-link ready with switches\n'
   # Reads until the server's end of the connection closes. No output.
   cat >/dev/null
   exit 0
@@ -488,12 +491,14 @@ switched_off() {
   exit "$switched_off_status"
 }
 
-# The refusal for a switch that is off, in the words of the request.
+# The refusal for a switch that is off, in the words of the request, with
+# the command that switches it on for this link (the server may pass it on
+# to the person at this computer).
 refuse_switched_off() {
   if [[ $needed_switch == screen ]]; then
-    switched_off "the screen is switched off on this computer"
+    switched_off "the screen is switched off on this computer (to allow it there: companion-link $link_name allow screen)"
   fi
-  switched_off "$not_done: input is switched off on this computer"
+  switched_off "$not_done: input is switched off on this computer (to allow it there: companion-link $link_name allow input 15m)"
 }
 
 # The refusal when the switch cannot be told; REASON says why.
@@ -598,14 +603,13 @@ check_switch() {
     cannot_tell "the switch file is not a readable file of this user"
   fi
 
-  # The whole file in one read of at most 300 bytes, compared with its size
-  # in bytes (LC_ALL=C): `read` drops NUL bytes silently, so a file with one
-  # is shorter as text than on disk, and refused.
-  local size
+  # The whole file in one read of one open file (a change by
+  # companion-link replaces the file, so a second open could see another
+  # version). `read -d '' -n 300` stops at a NUL byte, after 300 bytes
+  # (LC_ALL=C), or at the end of the file, and only the end makes it fail:
+  # success means a NUL byte or a file too long to be a switch file.
   local text=''
-  size=$(wc -c <"$file" 2>/dev/null)
-  IFS= read -r -d '' -N 300 text <"$file"
-  if [[ ! $size =~ ^[0-9]{1,3}$ ]] || ((size > 300 || ${#text} != size)); then
+  if IFS= read -r -d '' -n 300 text <"$file"; then
     cannot_tell "the switch file is not understood"
   fi
   local pattern=$'^screen (on|off)\ninput (off|session|until ([1-9][0-9]{0,11}))\nhyprland ([A-Za-z0-9_-]+)\n$'

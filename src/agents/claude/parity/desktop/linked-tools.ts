@@ -79,8 +79,8 @@ const whereItActs =
 /** Said in every tool's description: the switches on that computer. */
 const switchesNote =
   'The user decides on that computer what you may do: "screen" (look) and "input" (act, for a limited time). ' +
-  'If a call fails with "switched off on this computer", the user must switch it on there ' +
-  '(companion-link allow screen, or companion-link allow input 15m); tell them and do not retry until they say so. ' +
+  'If a call fails with "switched off on this computer", the user must switch it on there, with the command the refusal names ' +
+  '(companion-link NAME allow screen, or companion-link NAME allow input 15m; NAME may be left out when one server is linked); tell them and do not retry until they say so. ' +
   'If the linked device is not connected, do not retry in a loop.';
 
 /** A guideline shared by all six tools. */

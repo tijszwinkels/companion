@@ -155,7 +155,7 @@ test('hold answers ready, needs no session and ends with its input', async (cont
   // runEntry ends the input at once: hold answers and ends.
   const result = await hold.finished;
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.toString(), 'companion-link ready\n');
+  assert.equal(result.stdout.toString(), 'companion-link ready with switches\n');
   assert.deepEqual(await device.calls(), []);
 });
 
@@ -819,7 +819,7 @@ test('through a real sshd: the forced command, and nothing else, runs', async (c
 
   const ready = await rig.sshRequest('hold').finished;
   assert.equal(ready.status, 0, ready.stderr);
-  assert.equal(ready.stdout.toString(), 'companion-link ready\n');
+  assert.equal(ready.stdout.toString(), 'companion-link ready with switches\n');
 
   const active = await rig.sshRequest('activewindow', '', true).finished;
   assert.equal(active.status, 0, active.stderr);

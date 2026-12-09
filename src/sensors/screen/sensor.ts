@@ -11,7 +11,16 @@ import { command } from '../../system/command.ts';
  * captures fail the frame as before.
  */
 export class ScreenUnavailableError extends Error {
-  constructor(reason: string) {
+  /**
+   * Why there is no screen: `not-connected` (the link is down or did not
+   * answer) or `screen-switched-off` (the device refused: its screen switch
+   * is off or cannot be told). The pipeline keeps it with the frame, so a
+   * processor can name the reason for this utterance.
+   */
+  constructor(
+    reason: string,
+    readonly kind: 'not-connected' | 'screen-switched-off' = 'not-connected',
+  ) {
     super(reason);
     this.name = 'ScreenUnavailableError';
   }

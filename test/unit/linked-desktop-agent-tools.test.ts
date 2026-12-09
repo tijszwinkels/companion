@@ -174,7 +174,7 @@ test('the linked tools exist only when switched on and announced by the listener
   );
   for (const tool of turn.tools.filter((tool) => linkedToolNames.includes(tool.name))) {
     assert.match(tool.description, /the user's own computer/, tool.name);
-    assert.match(tool.description, /companion-link allow screen/, tool.name);
+    assert.match(tool.description, /companion-link NAME allow screen/, tool.name);
     assert.match(tool.description, /do not retry/i, tool.name);
   }
 
@@ -245,7 +245,7 @@ test('each tool × the switches: carried out only as far as the device allows', 
     const result = await call(byName, name, parameters);
     assert.equal(result.ok, false, name);
     assert.match(result.text, /switched off on this computer/, name);
-    assert.match(result.text, /companion-link allow/, name);
+    assert.match(result.text, /companion-link test allow/, name);
     assert.match(result.text, /do not retry/, name);
   }
   const programs = async () =>
@@ -318,6 +318,53 @@ test('each tool × the switches: carried out only as far as the device allows', 
   assert.equal(await rig.typed(), typedBefore + 'once');
   await typeTool.execute('toolu_another', once, signal);
   assert.equal(await rig.typed(), typedBefore + 'onceonce');
+
+  // An acting call must name its tool call.
+  const unnamed = await post(lease, {
+    method: 'linked-desktop',
+    request: 'key',
+    window,
+    keys: 'Return',
+  });
+  assert.equal(unnamed.status, 400);
+
+  // An acting call cancelled while it runs (the bridge went away): a
+  // repeated delivery hears that it may or may not have happened, never
+  // that it was not performed.
+  await rig.control({ typeDelayMs: 50 });
+  const typedBeforeCancel = (await rig.typed()).length;
+  const cancel = new AbortController();
+  const cancelled = fetch(lease.endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${lease.token}` },
+    body: JSON.stringify({
+      method: 'linked-desktop',
+      requestId: 'toolu_cancelled',
+      request: 'type',
+      window,
+      text: 'c'.repeat(100),
+    }),
+    signal: cancel.signal,
+  }).catch(() => undefined);
+  await eventually(
+    async () => (await rig.typed()).length > typedBeforeCancel,
+    20_000,
+    'typing to start',
+  );
+  cancel.abort();
+  await cancelled;
+  await eventually(async () => (await rig.programsRunning()).length === 0, 20_000, 'wtype to stop');
+  const repeated = await post(lease, {
+    method: 'linked-desktop',
+    requestId: 'toolu_cancelled',
+    request: 'type',
+    window,
+    text: 'c'.repeat(100),
+  });
+  assert.equal(repeated.status, 409, JSON.stringify(repeated.body));
+  assert.equal(repeated.body.code, 'unconfirmed');
+  assert.match(String(repeated.body.error), /may or may not have happened/);
+  await rig.control({});
 
   // More calls at once than the listener carries: the rest are refused as
   // busy, with nothing done.

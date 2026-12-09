@@ -47,17 +47,14 @@ export type AgentDesktopReply =
       httpStatus: number;
     };
 
-/** What the agent is told to do about a switch that is off, by the switch. */
-function switchAdvice(switchName: 'screen' | 'input'): string {
-  const command =
-    switchName === 'screen'
-      ? '`companion-link allow screen`'
-      : '`companion-link allow input 15m` (or 1h, 8h, session)';
-  return (
-    ` The user decides this on their own computer (the linked device): they can switch it on there with ${command}. ` +
-    'Tell the user; do not retry until they say it is on.'
-  );
-}
+/**
+ * What the agent is told about a switch that is off. The device's refusal
+ * already names the command for this link ("companion-link NAME allow …");
+ * the advice says who has to run it and that retrying does not help.
+ */
+const switchAdvice =
+  ' Only the user can switch it on, on their own computer (the linked device), with the command named above (15m may also be 1h, 8h or session). ' +
+  'Tell the user; do not retry until they say it is on.';
 
 export async function serveAgentDesktopRequest(
   link: DesktopLink,
@@ -100,10 +97,7 @@ export async function serveAgentDesktopRequest(
         return {
           ok: false,
           code: 'switched-off',
-          message:
-            error.message +
-            '.' +
-            switchAdvice(screenRequestWords.has(request.word) ? 'screen' : 'input'),
+          message: error.message + '.' + switchAdvice,
           httpStatus: 403,
         };
       }

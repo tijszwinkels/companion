@@ -62,7 +62,10 @@ export class LinkedScreenSensor implements ScreenSensor {
       }
 
       if (error instanceof LinkedDeviceError && error.switchedOff) {
-        throw new ScreenUnavailableError(`${screenSwitchedOff} (${error.message})`);
+        throw new ScreenUnavailableError(
+          `${screenSwitchedOff} (${error.message})`,
+          'screen-switched-off',
+        );
       }
 
       // capture.ts bounds the whole capture by five seconds. Reaching that

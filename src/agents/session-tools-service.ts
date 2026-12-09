@@ -200,14 +200,18 @@ interface Lease {
   /**
    * Replies to the linked desktop's acting calls by their call identity (the
    * tool-use ID and the request), so that a repeated delivery of the same
-   * call does not type, press or click twice. Bounded: the oldest go first.
+   * call does not type, press or click twice. Kept for the whole turn; when
+   * full, further acting calls are refused (`maximumDesktopReceiptsPerTurn`).
    */
   desktopReceipts: Map<string, Promise<ToolReply>>;
   release(): void;
 }
 
-/** Acting linked-desktop calls remembered per turn (see `desktopReceipts`). */
-const maximumDesktopReceiptsPerTurn = 256;
+/**
+ * Acting linked-desktop calls one turn may make (see `desktopReceipts`):
+ * far more than a desktop task needs, and a bound on what the turn keeps.
+ */
+export const maximumDesktopReceiptsPerTurn = 1000;
 
 /**
  * Linked-desktop calls carried at once, for all turns together: each is an
@@ -449,19 +453,28 @@ export class SessionToolService {
       );
     }
 
-    // A repeated delivery of an acting call gets the first call's reply.
+    // An acting call needs its call identity (the tool-use ID): a repeated
+    // delivery gets the first call's reply instead of acting twice.
     const requestId = command.requestId;
     const acting =
       typeof command.request === 'string' &&
       !['activewindow', 'monitors', 'clients', 'screenshot'].includes(command.request);
-    const receiptKey =
-      acting && typeof requestId === 'string' && requestId.length > 0 && requestId.length <= 200
-        ? `${command.request}:${requestId}`
-        : undefined;
-    if (receiptKey !== undefined) {
+    let receiptKey: string | undefined;
+    if (acting) {
+      if (typeof requestId !== 'string' || requestId.length === 0 || requestId.length > 200) {
+        throw new SessionToolError('invalid', 'Missing tool call identity', 400);
+      }
+      receiptKey = `${command.request}:${requestId}`;
       const previous = lease.desktopReceipts.get(receiptKey);
       if (previous) {
         return previous;
+      }
+      if (lease.desktopReceipts.size >= maximumDesktopReceiptsPerTurn) {
+        throw new SessionToolError(
+          'limit',
+          `At most ${maximumDesktopReceiptsPerTurn} desktop actions per turn; nothing was done`,
+          429,
+        );
       }
     }
 
@@ -486,6 +499,21 @@ export class SessionToolService {
         }
         return { status: answer.httpStatus, body: { error: answer.message, code: answer.code } };
       })
+      .catch((error: unknown): ToolReply => {
+        // An acting call ended by the turn's end or the caller going away
+        // may already have typed, pressed or clicked: never "not performed".
+        if (acting && signal.aborted) {
+          return {
+            status: 409,
+            body: {
+              code: 'unconfirmed',
+              error:
+                'The desktop action was cancelled while it ran; it may or may not have happened. Take a fresh screenshot before anything else.',
+            },
+          };
+        }
+        throw error;
+      })
       .finally(() => {
         this.desktopCallsRunning -= 1;
       });
@@ -495,10 +523,6 @@ export class SessionToolService {
         receiptKey,
         reply.catch((error) => this.failure(error)),
       );
-      if (lease.desktopReceipts.size > maximumDesktopReceiptsPerTurn) {
-        const oldest = lease.desktopReceipts.keys().next().value as string;
-        lease.desktopReceipts.delete(oldest);
-      }
     }
     return reply;
   }

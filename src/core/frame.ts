@@ -44,6 +44,12 @@ export interface SensorFrame {
   /** Sidebar state captured with the screenshot, before transcription/inference. */
   interaction?: InteractionContext;
   /**
+   * Why a frame has no screenshot although a screen sensor exists (a linked
+   * desktop, see ScreenUnavailableError); absent otherwise, and always
+   * absent with a desktop or without one.
+   */
+  screenUnavailable?: 'not-connected' | 'screen-switched-off';
+  /**
    * Capture-storage admission of the observation. Pipeline frames always
    * carry one; an explicit history action has none, and agent sessions then
    * decide when the conversation starts. Never makes anything saveable alone.

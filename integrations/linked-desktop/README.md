@@ -170,11 +170,16 @@ laptop-backup: off
 ```
 
 (`off`, `screen`, `input until HH:MM`, `input until logout`, or
-`cannot tell (why)`.) With several links, name the link first:
+`cannot tell (why)`.) A refusal names the command that switches the
+refused switch on for that link, for example `the screen is switched off on
+this computer (to allow it there: companion-link office allow screen)`, so
+an agent can tell you exactly what to run. With several links, name the link first:
 `companion-link office allow screen`. Without a name, `deny` switches every
 link off and `status` lists every link; `allow` then needs a name. With one
 link the name may be left out. `allow` and `status` must run inside your
-desktop session (a terminal on the desktop); `deny` works from anywhere.
+desktop session (a terminal on the desktop); `deny` works from anywhere,
+switches off only what it names, and keeps going when one link's file
+cannot be written (it reports that link at the end).
 Link names `allow`, `deny`, `status` and `help` are not valid; a key line
 with an invalid name is reported and left out, and the other links still
 work. Each change replaces the link's file in one step, under a lock, so
@@ -359,10 +364,6 @@ typing, keys and clicks.
   next request is refused.
 - **Screenshots for agents are at most 1280 pixels a side.** A larger
   window comes back scaled down; small text may then be hard to read.
-- **`focus_window` refused by the input switch** reports, as the local tool
-  does after any failure past its first check, that focus "may have
-  changed"; the device's reason follows ("not focused: input is switched
-  off on this computer"), and nothing was focused.
 - **Each tool call is one or more requests over SSH**, each about 60–90 ms
   more than locally on loopback, plus the network's round trip. A
   screenshot is three requests.
@@ -679,7 +680,10 @@ it first, or it keeps holding the server's port:
 `systemctl --user disable --now companion-link.service` and
 `rm ~/.config/systemd/user/companion-link.service`. Its key line needs the
 `companion-link:NAME` comment and the `Match` block `ExposeAuthInfo yes`
-(step 2); until then every request is refused ("cannot tell"). The new service is a template,
+(step 2); until then every request is refused ("cannot tell"). Update the
+device's entry script too: a listener of this version does not use an
+older one, which enforces no switches (its log says "the device's entry
+script is older …", and the link stays not connected). The new service is a template,
 `companion-link@NAME.service`, that connects to the Host entry
 `companion-server-NAME`. If the server's port is not `22022`, change it in
 the file (for different ports per link, install a copy per link). Then:
@@ -760,12 +764,17 @@ On the device, first the key, then the connection, then the rest:
 
 ```sh
 rm ~/.ssh/companion-link_authorized_keys
-systemctl --user disable --now 'companion-link@*.service'
+systemctl --user list-units --all --plain --no-legend 'companion-link@*'   # every link's instance
+systemctl --user disable --now companion-link@office.service             # for each of them
+systemctl --user list-units --all --plain --no-legend 'companion-link@*'   # must show none running
 rm ~/.config/systemd/user/companion-link@.service ~/.local/bin/companion-link-entry \
   ~/.local/bin/companion-link ~/.local/bin/companion-link-pointer
 rm -rf "$XDG_RUNTIME_DIR/companion-link"
 systemctl --user daemon-reload
 ```
+
+(`systemctl disable` takes the instances' full names, not a pattern; only
+when none is left running is the server cut off.)
 
 Then remove the `Match Address 127.0.0.1,::1` block from the device's
 `/etc/ssh/sshd_config` and reload its SSH server, and remove the

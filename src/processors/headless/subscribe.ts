@@ -70,7 +70,7 @@ export function subscribeHeadlessProcessors(
     const enter = new EnterTextToApplication(log, preview, undefined, activity);
     new TypingThroughLink(send, false, link, log, activity).subscribe(router);
     new TypingThroughLink(enter, true, link, log, activity).subscribe(router);
-    new TypingWithoutLink(log, activity, link).subscribe(router);
+    new TypingWithoutLink(log, activity).subscribe(router);
     new SwitchedOffOutcome('input', log, activity).subscribe(router);
     new SwitchedOffOutcome('screen', log, activity).subscribe(router);
   } else {

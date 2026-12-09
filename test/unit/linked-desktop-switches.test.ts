@@ -19,13 +19,26 @@
 
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { chmod, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 
+import { DesktopLink } from '../../src/linked-desktop/link.ts';
 import {
   collect,
+  eventually,
+  linkedHost,
   linkedRig,
   linkName,
   standInDevice,
@@ -63,9 +76,10 @@ function offMessage(word: string): string {
           ? 'not pressed'
           : 'not typed';
   const screen = ['activewindow', 'monitors', 'clients', 'screenshot'].includes(word);
+  // The refusal names the command that switches it on for this link.
   return screen
-    ? 'companion-link: the screen is switched off on this computer\n'
-    : `companion-link: ${notDone}: input is switched off on this computer\n`;
+    ? `companion-link: the screen is switched off on this computer (to allow it there: companion-link ${linkName} allow screen)\n`
+    : `companion-link: ${notDone}: input is switched off on this computer (to allow it there: companion-link ${linkName} allow input 15m)\n`;
 }
 
 /** Run one request as the listener does (input open until the answer). */
@@ -164,7 +178,7 @@ test('every request needs its switch: carried out only while it is on', async (c
   // `hold` needs no switch, and no key identity either.
   const hold = await device.runEntry('hold', '', { SSH_USER_AUTH: '' }).finished;
   assert.equal(hold.status, 0);
-  assert.equal(hold.stdout.toString(), 'companion-link ready\n');
+  assert.equal(hold.stdout.toString(), 'companion-link ready with switches\n');
 });
 
 test('switches that cannot be told refuse every request ("cannot tell")', async (context) => {
@@ -427,7 +441,8 @@ test('companion-link: each form, its file, and wrong arguments', async (context)
   assert.equal(result.status, 0, result.stderr);
   assert.equal(
     await readFile(switchFile(device), 'utf8'),
-    'screen off\ninput off\nhyprland unknown\n',
+    // Only the screen is switched off; input and the login stay as stored.
+    'screen off\ninput session\nhyprland earlier-login\n',
   );
 
   // A broken file shows "cannot tell"; a change starts again from off.
@@ -509,6 +524,25 @@ test('companion-link: several links, each with its own switches', async (context
 
   result = await run('deny', 'all');
   assert.equal(result.stdout.toString(), 'office: off\nhome: off\n');
+
+  // Outside the desktop session, `deny` switches off only what it names and
+  // keeps the login the switches belong to.
+  await run('office', 'allow', 'screen');
+  await run('office', 'allow', 'input', 'session');
+  result = await companionLink(device, ['office', 'deny', 'input'], keys, null);
+  assert.equal(result.status, 0, result.stderr);
+  result = await run('office', 'status');
+  assert.equal(result.stdout.toString(), 'office: screen\n');
+
+  // One link's file cannot be written: `deny all` still reaches the other.
+  await run('home', 'allow', 'screen');
+  await rm(switchFile(device, 'office'));
+  await mkdir(switchFile(device, 'office'));
+  result = await run('deny', 'all');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /cannot write the switches of office/);
+  result = await run('home', 'status');
+  assert.equal(result.stdout.toString(), 'home: off\n');
 
   // A link only in a comment does not exist.
   result = await run('old', 'allow', 'screen');
@@ -607,7 +641,7 @@ test('through a real sshd: two links, each server held to its own switches', asy
   for (const key of [rig.clientKey, otherKey]) {
     const result = await through(key, 'activewindow');
     assert.equal(result.status, switchedOff);
-    assert.equal(result.stderr, 'companion-link: the screen is switched off on this computer\n');
+    assert.match(result.stderr, /^companion-link: the screen is switched off on this computer /);
   }
 
   // The screen for the rig's link only: the other server is still refused.
@@ -616,6 +650,8 @@ test('through a real sshd: two links, each server held to its own switches', asy
   assert.equal(result.status, 0, result.stderr);
   result = await through(otherKey, 'activewindow');
   assert.equal(result.status, switchedOff);
+  // The refusal names the command for the asking server's own link.
+  assert.match(result.stderr, /\(to allow it there: companion-link other allow screen\)/);
 
   // Input for the other link only: it may type, but not look; the rig's
   // link may look, but not type.
@@ -627,10 +663,40 @@ test('through a real sshd: two links, each server held to its own switches', asy
   assert.equal(result.status, switchedOff);
   assert.equal(
     result.stderr,
-    'companion-link: not typed: input is switched off on this computer\n',
+    'companion-link: not typed: input is switched off on this computer (to allow it there: companion-link test allow input 15m)\n',
   );
   assert.equal(await rig.typed(), 'hello');
 
   result = await switches('status');
   assert.match(result.stdout.toString(), /^test: screen\nother: input until [0-9]{2}:[0-9]{2}\n$/);
+});
+
+test('the listener does not use an older entry script, which enforces no switches', async (context) => {
+  const rig = await linkedRig(context);
+  // The device still runs an entry script of the earlier version: it
+  // answers `hold` with the old ready line.
+  await writeFile(rig.entry, "#!/bin/sh\nprintf 'companion-link ready\\n'\nexec cat >/dev/null\n");
+
+  const runtime = await mkdtemp(join(rig.directory, 'rt-'));
+  const lines: string[] = [];
+  const link = new DesktopLink({
+    host: linkedHost,
+    runtimeDirectory: runtime,
+    ssh: rig.ssh,
+    log: (line) => lines.push(line),
+    retryDelaysMs: [200, 400],
+  });
+  context.after(() => link.close());
+  await link.start();
+  await eventually(
+    async () =>
+      lines.some((line) => /entry script is older and does not enforce the switches/.test(line)),
+    20_000,
+    'the reason in the log',
+  );
+  assert.equal(link.connected, false);
+  await assert.rejects(
+    link.run('hyprctl', ['-j', 'activewindow'], AbortSignal.timeout(5000)),
+    /the linked device is not connected/,
+  );
 });

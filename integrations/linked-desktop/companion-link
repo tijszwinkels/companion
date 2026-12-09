@@ -229,6 +229,13 @@ read_switches() {
   input=off
   until=''
   problem=''
+  # Set when the file is valid but this command runs outside the desktop
+  # session: the stored values, as they are, and the login they belong to.
+  stored_valid=''
+  stored_screen=''
+  stored_input=''
+  stored_until=''
+  stored_instance=''
   if [[ ! -e $directory && ! -L $directory ]] || [[ ! -e $permissions && ! -L $permissions ]]; then
     return
   fi
@@ -244,13 +251,11 @@ read_switches() {
     return
   fi
 
-  # One read of the whole file, compared with its size: `read` drops NUL
-  # bytes, so a file with one is refused.
-  local size
+  # One read of one open file, as the entry script reads it: it fails
+  # only at the end of the file; success means a NUL byte or more than 300
+  # bytes, and the file is not understood.
   local text=''
-  size=$(wc -c <"$file" 2>/dev/null)
-  IFS= read -r -d '' -N 300 text <"$file"
-  if [[ ! $size =~ ^[0-9]{1,3}$ ]] || ((size > 300 || ${#text} != size)); then
+  if IFS= read -r -d '' -n 300 text <"$file"; then
     problem="the switch file is not understood"
     return
   fi
@@ -259,12 +264,16 @@ read_switches() {
     problem="the switch file is not understood"
     return
   fi
-  local stored_instance=${BASH_REMATCH[4]}
+  stored_instance=${BASH_REMATCH[4]}
   screen=${BASH_REMATCH[1]}
   input=${BASH_REMATCH[2]%% *}
   until=${BASH_REMATCH[3]}
 
   if [[ -z $instance ]]; then
+    stored_valid=yes
+    stored_screen=$screen
+    stored_input=$input
+    stored_until=$until
     problem="run companion-link in your desktop session to see its switches"
     return
   fi
@@ -353,11 +362,20 @@ fi
 now=''
 printf -v now '%(%s)T' -1
 
+failed=()
 for link in "${targets[@]}"; do
   read_switches "$link"
-  # Switches that cannot be told are rewritten from "off": a change only
-  # ever starts from the safe state.
-  if [[ -n $problem || -z $instance ]]; then
+  # The login the written switches belong to: this one. Outside the desktop
+  # session (only `deny` gets here) a valid file keeps its own login and the
+  # switch that is not denied. Switches that cannot be told are rewritten
+  # from "off": a change only ever starts from the safe state.
+  write_instance=${instance:-unknown}
+  if [[ -n $stored_valid ]]; then
+    screen=$stored_screen
+    input=$stored_input
+    until=$stored_until
+    write_instance=$stored_instance
+  elif [[ -n $problem ]]; then
     screen=off
     input=off
     until=''
@@ -394,23 +412,25 @@ for link in "${targets[@]}"; do
   if [[ $input == until ]]; then
     input_value="until $until"
   fi
-  # Only `deny` may run outside the desktop session; what it writes is off.
-  stored_instance=${instance:-unknown}
 
   # A new file beside the old one (mode 0600 from mktemp), then a rename,
-  # which replaces the old file in one step.
-  draft=$(mktemp "$permissions/.$link.XXXXXX") || fail "cannot write the switches of $link"
-  if ! printf 'screen %s\ninput %s\nhyprland %s\n' "$screen" "$input_value" "$stored_instance" >"$draft"; then
+  # which replaces the old file in one step. -T: the destination is that
+  # exact name, never a directory to move into. A link that fails does not
+  # stop the others: `deny` must reach every link it can.
+  draft=$(mktemp "$permissions/.$link.XXXXXX") || {
+    failed+=("$link")
+    continue
+  }
+  if ! printf 'screen %s\ninput %s\nhyprland %s\n' "$screen" "$input_value" "$write_instance" >"$draft" ||
+    ! mv -f -T -- "$draft" "$permissions/$link"; then
     rm -f -- "$draft"
-    fail "cannot write the switches of $link"
-  fi
-  # -T: the destination is that exact name, never a directory to move into.
-  if ! mv -f -T -- "$draft" "$permissions/$link"; then
-    rm -f -- "$draft"
-    fail "cannot write the switches of $link"
+    failed+=("$link")
   fi
 done
 
 for link in "${targets[@]}"; do
   status_line "$link"
 done
+if ((${#failed[@]} > 0)); then
+  fail "cannot write the switches of ${failed[*]}"
+fi

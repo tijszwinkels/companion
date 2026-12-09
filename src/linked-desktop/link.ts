@@ -53,12 +53,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { LinkedDeviceError, LinkUnavailableError, linkNotConnected } from './errors.ts';
-import {
-  linkRequestFor,
-  screenRequestWords,
-  type LinkRequest,
-  type LinkRequestWord,
-} from './requests.ts';
+import { linkRequestFor, type LinkRequest } from './requests.ts';
 import {
   checkHostAlias,
   checkResolvedConfiguration,
@@ -70,8 +65,16 @@ import {
   resolveArguments,
 } from './ssh-arguments.ts';
 
-/** What the device's `hold` request prints once the connection is usable. */
-export const readyLine = 'companion-link ready';
+/**
+ * What the device's `hold` request prints once the connection is usable.
+ * "with switches": the entry script enforces the device's switches
+ * (integrations/linked-desktop/README.md, "The switches"). An entry script
+ * of an earlier version prints only `olderReadyLine` and enforces none: the
+ * listener refuses to use it (the link stays not connected, with the reason
+ * in the log), so nothing reaches a device whose person cannot decide.
+ */
+export const readyLine = 'companion-link ready with switches';
+const olderReadyLine = 'companion-link ready';
 
 /** The exit status with which `ssh` itself reports a failed connection. */
 const sshFailureStatus = 255;
@@ -242,18 +245,6 @@ export class DesktopLink extends EventEmitter {
   get state(): LinkState {
     return this.currentState;
   }
-
-  /**
-   * Whether the device's latest answer to a request of the listener's own
-   * (the screenshot at the end of speech, the focus check before typing)
-   * that looks at its screen was "the screen is switched off on this
-   * computer". Only `run`/`runFor` update it, never the agents' calls
-   * (`carry`), so an agent looking at the screen cannot change the reason
-   * shown for speech. It is only what the device last said: the server
-   * learns the switches only when it asks. TypingWithoutLink uses it to name
-   * the reason a frame has no screenshot.
-   */
-  screenSwitchedOff = false;
 
   get connected(): boolean {
     return this.currentState === 'connected';
@@ -515,10 +506,15 @@ export class DesktopLink extends EventEmitter {
           return;
         }
         output += text;
-        if (output.split('\n').includes(readyLine)) {
+        const lines = output.split('\n');
+        if (lines.includes(readyLine)) {
           ready = true;
           clearTimeout(readyTimer);
           this.setState('connected', '');
+        } else if (lines.includes(olderReadyLine)) {
+          errors +=
+            " the device's entry script is older and does not enforce the switches: install the new companion-link-entry and companion-link there";
+          child.kill('SIGKILL');
         } else if (output.length > 1000) {
           // Not the entry script: an unexpected program answers.
           errors += ' unexpected answer from the device';
@@ -582,16 +578,7 @@ export class DesktopLink extends EventEmitter {
   ): Promise<Buffer> {
     // Refused calls never reach the link (requests.ts).
     const request = linkRequestFor(file, args, window);
-    try {
-      const answer = await this.carry(request, signal, maxBuffer, file);
-      this.noteScreenSwitch(request.word, undefined);
-      return answer;
-    } catch (error) {
-      if (error instanceof LinkUnavailableError || error instanceof LinkedDeviceError) {
-        this.noteScreenSwitch(request.word, error);
-      }
-      throw error;
-    }
+    return this.carry(request, signal, maxBuffer, file);
   }
 
   /**
@@ -718,25 +705,6 @@ export class DesktopLink extends EventEmitter {
     }
 
     return Buffer.concat(answer);
-  }
-
-  /**
-   * Keep `screenSwitchedOff` up to date from a request that looks at the
-   * screen: answered means on, refused with the switched-off status means
-   * off. Anything else (the link dropped, another failure) says nothing.
-   */
-  private noteScreenSwitch(
-    word: LinkRequestWord,
-    failure: LinkUnavailableError | LinkedDeviceError | undefined,
-  ): void {
-    if (!screenRequestWords.has(word)) {
-      return;
-    }
-    if (failure === undefined) {
-      this.screenSwitchedOff = false;
-    } else if (failure instanceof LinkedDeviceError && failure.switchedOff) {
-      this.screenSwitchedOff = true;
-    }
   }
 
   /** The error for a request that ended, or nothing when it succeeded. */
