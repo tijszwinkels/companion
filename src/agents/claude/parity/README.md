@@ -31,6 +31,14 @@ Companion never creates or edits it.
 ```
 
 - Each section enables one tool group; omit a section to leave its tools out.
+- `"desktop": { "linkedDevice": true }` is for a Companion on a server with a
+  linked desktop (`--headless --linked-desktop`): the desktop group then acts
+  on the linked device through the listener's link, with two more tools
+  (`type_text_active_window`, `press_keys_active_window`), and only when the
+  listener announces the `linked-desktop` capability for the turn; otherwise
+  there are no desktop tools. `pointerHelper` cannot be combined with it (the
+  device has its own). See `desktop/linked-tools.ts` and the
+  [linked desktop guide](../../../../integrations/linked-desktop/README.md#desktop-tools-for-agents).
 - **Trust:** `openRig.directory` names code, not data. The bridge imports that
   checkout's `lib/tasks.mjs` and `lib/previews.mjs` and runs them inside the
   bridge process with the user's permissions, on every OpenRig tool call.

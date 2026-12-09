@@ -21,6 +21,7 @@ export const maxAgentDepth = 3;
 export const maxLifecycleActionsPerTurn = 6;
 
 import { sessionToolCapabilities, type SessionToolCapability } from './session-tools.ts';
+import type { AgentDesktopReply } from '../linked-desktop/agent-service.ts';
 import type {
   AgentPresentOutcome,
   AgentPresentRequest,
@@ -152,6 +153,18 @@ export interface SessionToolHost {
   presentationAvailable?(): boolean;
   /** Show the calling conversation in its own window, or return it to the sidebar. */
   present?(request: AgentPresentRequest, signal: AbortSignal): Promise<AgentPresentOutcome>;
+  /**
+   * Whether this listener has a linked desktop (`--headless --linked-desktop`).
+   * Read once per lease, so the `linked-desktop` capability is announced for a
+   * whole turn or not at all. Absent: never.
+   */
+  linkedDesktopAvailable?(): boolean;
+  /**
+   * One call of the agents' desktop tools, carried through the link to the
+   * device (src/linked-desktop/agent-service.ts). `signal` ends when the
+   * turn ends or the caller goes away.
+   */
+  linkedDesktop?(call: Record<string, unknown>, signal: AbortSignal): Promise<AgentDesktopReply>;
 }
 
 export interface ToolReply {
@@ -247,6 +260,11 @@ export class SessionToolService {
         }
         if (capability === 'session-present') {
           return this.host.present !== undefined && this.host.presentationAvailable?.() === true;
+        }
+        if (capability === 'linked-desktop') {
+          return (
+            this.host.linkedDesktop !== undefined && this.host.linkedDesktopAvailable?.() === true
+          );
         }
         return true;
       }),
@@ -368,7 +386,38 @@ export class SessionToolService {
     // Authority is checked again after the body arrives: the turn may have
     // ended while an authenticated request was still being received.
     this.assertLive(lease);
+
+    // The linked desktop's calls are bounded by the caller too: when the
+    // bridge gives up, the request on the device is stopped.
+    if (command.method === 'linked-desktop') {
+      const callerGone = new AbortController();
+      response.once('close', () => callerGone.abort());
+      this.reply(response, await this.linkedDesktop(lease, command, callerGone.signal));
+      return;
+    }
     this.reply(response, await this.dispatch(lease, command));
+  }
+
+  /**
+   * One call of the agents' desktop tools on a linked desktop. Not counted
+   * against the turn's session actions or receipts: a desktop task takes
+   * many calls, and each has its own checks on the listener and the device.
+   * Only offered (capability `linked-desktop`) when the host has a link.
+   */
+  private async linkedDesktop(
+    lease: Lease,
+    command: Record<string, unknown>,
+    callerGone: AbortSignal,
+  ): Promise<ToolReply> {
+    if (!this.host.linkedDesktop || this.host.linkedDesktopAvailable?.() !== true) {
+      throw new SessionToolError('unsupported', 'This Companion has no linked desktop', 409);
+    }
+    const signal = AbortSignal.any([lease.signal, callerGone]);
+    const reply = await this.host.linkedDesktop(command, signal);
+    if (reply.ok) {
+      return { status: 200, body: { answer: reply.answer } };
+    }
+    return { status: reply.httpStatus, body: { error: reply.message, code: reply.code } };
   }
 
   /** Refuse work for a lease that was released or whose turn was cancelled. */

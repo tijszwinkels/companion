@@ -18,13 +18,37 @@
 #
 #   hold          answer "companion-link ready", then wait for the end of
 #                 input (keeps the server's shared connection open)
+#
+# Requests that look at the screen (need the `screen` switch):
 #   activewindow  hyprctl -j activewindow
 #   monitors      hyprctl -j monitors
+#   clients       hyprctl -j clients (the list of windows)
 #   screenshot    input: "SCALE X Y WIDTH HEIGHT\n"
 #                 grim -t png -s SCALE -g "X,Y WIDTHxHEIGHT" -
+#
+# Requests that act (need the `input` switch):
 #   type          input: "WINDOW\n", "BYTES\n", then exactly BYTES bytes of
 #                 UTF-8 text; wtype -d 1 -- TEXT
 #   key-return    input: "WINDOW\n"; wtype -k Return
+#   key           input: "WINDOW\n", "KEYS\n" (one key or combination from
+#                 a fixed list, for example ctrl+l); wtype -M … -k … -m …
+#   click         input: "WINDOW\n", "X Y\n" (a point of the screen, in
+#                 logical pixels, inside that window); moves the pointer
+#                 there and clicks with companion-link-pointer, the pointer
+#                 helper installed beside this script
+#   focus         input: "WINDOW\n"; brings that window to the front
+#                 (hyprctl dispatch hl.dsp.focus)
+#
+# The switches. The person at this computer decides what each Companion
+# server may do, with the `companion-link` command beside this script; this
+# script only reads them, at every request. Each server has its own key
+# line in ~/.ssh/companion-link_authorized_keys, ending in the comment
+# "companion-link:NAME"; sshd tells this script which key was used
+# (ExposeAuthInfo, $SSH_USER_AUTH), and the switches of that NAME apply:
+# $XDG_RUNTIME_DIR/companion-link/permissions/NAME. A missing file means
+# everything is off; a file that cannot be read or understood, or a request
+# whose server cannot be told, is refused ("cannot tell"). `hold` is always
+# allowed. See README.md, "The switches".
 #
 # WINDOW is the address of the window the keyboard action is for. Right
 # before typing starts, or before Return, the window in front is checked
@@ -41,11 +65,13 @@
 #
 # Exit status: the program's (255 becomes 1: ssh uses 255 for its own
 # failures; 124 means its time limit), 64 for a refused request or value,
-# 65 when nothing was typed because of the window in front, the keyboard
-# (locked, an exclusive layer, cannot tell) or a missing UTF-8 locale, 69
-# when no graphical session is
-# found, 75 when a program was stopped (or not started) because the input
-# ended early.
+# 65 when nothing was typed (or clicked) because of the window in front, the
+# keyboard (locked, an exclusive layer, cannot tell), a missing UTF-8 locale
+# or a missing pointer helper, 69 when no graphical session is found, 75
+# when a program was stopped (or not started) because the input ended
+# early, 77 when the switch the request needs is off on this computer or
+# cannot be told. 64, 65, 69 and 77 always mean that nothing was typed,
+# pressed, clicked or focused.
 #
 # Programs are found through PATH as sshd sets it; to use another wtype
 # (for example the patched one), set PATH in the forced command:
@@ -59,6 +85,7 @@ readonly refused_status=64
 readonly other_window_status=65
 readonly no_session_status=69
 readonly stopped_status=75
+readonly switched_off_status=77
 readonly maximum_text_bytes=65536
 # Seconds a query (hyprctl, grim) or Return may take on this computer.
 readonly query_seconds=10
@@ -80,21 +107,32 @@ if ((BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1))); 
 fi
 
 # The request: one word, compared as a whole string. `case` does not split
-# or expand the value it compares.
+# or expand the value it compares. Each word needs one switch: `screen` for
+# the requests that look, `input` for the requests that act.
 request=${SSH_ORIGINAL_COMMAND-}
 case "$request" in
-  hold | activewindow | monitors | screenshot | type | key-return) ;;
+  hold) needed_switch='' ;;
+  activewindow | monitors | clients | screenshot) needed_switch=screen ;;
+  type | key-return | key | click | focus) needed_switch=input ;;
   *) refuse "unknown request" ;;
 esac
 
+# How a refusal of an acting request begins: what was not done.
+case "$request" in
+  click) not_done='not clicked' ;;
+  focus) not_done='not focused' ;;
+  key) not_done='not pressed' ;;
+  *) not_done='not typed' ;;
+esac
+
 # Pass a program's exit status on, except the statuses this script itself
-# uses: 255 is ssh's own, and 64, 65 and 69 tell the listener that nothing
-# was typed. A program that exits with one of them may have typed (a
+# uses: 255 is ssh's own, and 64, 65, 69 and 77 tell the listener that
+# nothing was typed. A program that exits with one of them may have typed (a
 # wrapper around wtype, for example): it becomes 1, a plain failure.
 finish() {
   local status=$1
   case "$status" in
-    255 | "$refused_status" | "$other_window_status" | "$no_session_status") status=1 ;;
+    255 | "$refused_status" | "$other_window_status" | "$no_session_status" | "$switched_off_status") status=1 ;;
   esac
   exit "$status"
 }
@@ -160,6 +198,69 @@ window_in_front() {
   return 1
 }
 
+# The rectangle of the window in front, when it is WINDOW: sets front_x,
+# front_y, front_width and front_height from hyprctl's JSON lines
+# `"at": [X, Y],` and `"size": [W, H],`. As for the address, only lines that
+# start with the key count, so a window title cannot supply them. Exits with
+# the stopped status when the input ended; refuses (65) when another window
+# is in front or the rectangle cannot be read.
+read_front_rectangle() {
+  local expected=$1
+  local output
+  local status
+  output=$(query_output hyprctl -j activewindow)
+  status=$?
+  if ((status == stopped_status)); then
+    exit "$stopped_status"
+  fi
+  local address=''
+  local at=''
+  local size=''
+  local line
+  local number='(-?[0-9]{1,6})'
+  while IFS= read -r line; do
+    if [[ -z $address && $line =~ ^\{?[[:space:]]*\"address\":[[:space:]]*\"(0x[0-9a-fA-F]{1,16})\" ]]; then
+      address=${BASH_REMATCH[1]}
+    elif [[ -z $at && $line =~ ^[[:space:]]*\"at\":[[:space:]]*\[$number,[[:space:]]*$number\],?$ ]]; then
+      at="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+    elif [[ -z $size && $line =~ ^[[:space:]]*\"size\":[[:space:]]*\[$number,[[:space:]]*$number\],?$ ]]; then
+      size="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+    fi
+  done <<<"$output"
+  if ((status != 0)) || [[ -z $address ]]; then
+    printf 'companion-link: not clicked: no window in front\n' >&2
+    exit "$other_window_status"
+  fi
+  if [[ $address != "$expected" ]]; then
+    printf 'companion-link: not clicked: another window is in front\n' >&2
+    exit "$other_window_status"
+  fi
+  if [[ -z $at || -z $size ]]; then
+    printf 'companion-link: not clicked: cannot tell where the window is\n' >&2
+    exit "$other_window_status"
+  fi
+  front_x=$(decimal "${at% *}")
+  front_y=$(decimal "${at#* }")
+  front_width=$(decimal "${size% *}")
+  front_height=$(decimal "${size#* }")
+  if ((front_width <= 0 || front_height <= 0)); then
+    printf 'companion-link: not clicked: cannot tell where the window is\n' >&2
+    exit "$other_window_status"
+  fi
+}
+
+# The value of a decimal integer that already matched -?[0-9]{1,6}, such as
+# "-012". `10#` makes bash read it as decimal: with a leading zero it would
+# otherwise be octal.
+decimal() {
+  local text=$1
+  if [[ $text == -* ]]; then
+    printf '%s' "$((-(10#${text#-})))"
+  else
+    printf '%s' "$((10#$text))"
+  fi
+}
+
 # Run a query program watched (run_watched) and print its output; returns
 # the stopped status when the input ended, 1 when it failed, 0 otherwise.
 query_output() {
@@ -203,11 +304,11 @@ check_keyboard_not_taken() {
   # The complete reply, and nothing else: {"locked": true|false}.
   local lock_reply='^[[:space:]]*\{[[:space:]]*"locked":[[:space:]]*(true|false)[[:space:]]*\}[[:space:]]*$'
   if ((status != 0)) || [[ ! $output =~ $lock_reply ]]; then
-    printf 'companion-link: not typed: cannot tell whether the screen is locked\n' >&2
+    printf 'companion-link: %s: cannot tell whether the screen is locked\n' "$not_done" >&2
     exit "$other_window_status"
   fi
   if [[ ${BASH_REMATCH[1]} == true ]]; then
-    printf 'companion-link: not typed: the screen is locked\n' >&2
+    printf 'companion-link: %s: the screen is locked\n' "$not_done" >&2
     exit "$other_window_status"
   fi
 
@@ -219,13 +320,13 @@ check_keyboard_not_taken() {
   # Exactly "0:" (none), or a count and the names on one line.
   output=${output%$'\n'}
   if ((status != 0)) || [[ $output == *$'\n'* || ! $output =~ ^(0:|([1-9][0-9]{0,3}):(.*))$ ]]; then
-    printf 'companion-link: not typed: cannot tell whether a layer surface holds the keyboard (Hyprland with the Lua configuration is required)\n' >&2
+    printf 'companion-link: %s: cannot tell whether a layer surface holds the keyboard (Hyprland with the Lua configuration is required)\n' "$not_done" >&2
     exit "$other_window_status"
   fi
   if [[ $output != '0:' ]]; then
     # Namespaces come from other programs: shown with plain characters only.
     local names=${BASH_REMATCH[3]//[^A-Za-z0-9._,-]/?}
-    printf 'companion-link: not typed: the keyboard is in a layer surface (%s)\n' "${names:0:120}" >&2
+    printf 'companion-link: %s: the keyboard is in a layer surface (%s)\n' "$not_done" "${names:0:120}" >&2
     exit "$other_window_status"
   fi
 }
@@ -265,11 +366,11 @@ check_window_in_front() {
     exit "$stopped_status"
   fi
   if ((status != 0)); then
-    printf 'companion-link: not typed: no window in front\n' >&2
+    printf 'companion-link: %s: no window in front\n' "$not_done" >&2
     exit "$other_window_status"
   fi
   if [[ $current != "$expected" ]]; then
-    printf 'companion-link: not typed: another window is in front\n' >&2
+    printf 'companion-link: %s: another window is in front\n' "$not_done" >&2
     exit "$other_window_status"
   fi
 }
@@ -365,6 +466,175 @@ if [[ ! -d $XDG_RUNTIME_DIR || ! -O $XDG_RUNTIME_DIR ]]; then
 fi
 export XDG_RUNTIME_DIR
 
+# ---------------------------------------------------------------------------
+# Which Companion server is asking, and what its switches allow.
+#
+# The server is known by the key it authenticated with. sshd writes that
+# key to the file named by SSH_USER_AUTH (`ExposeAuthInfo yes` in the
+# guide's Match block): one line, "publickey TYPE BASE64". The key line in
+# the key file that holds exactly that key names the link in its comment,
+# "companion-link:NAME". The key file and the switch files belong to the
+# person at this computer; the server can write neither. Everything here is
+# compared as plain strings: nothing is evaluated.
+
+readonly link_name_pattern='^[a-z0-9][a-z0-9-]{0,31}$'
+
+# Refuse because a switch is off, or cannot be told. Nothing ran.
+switched_off() {
+  printf 'companion-link: %s\n' "$1" >&2
+  exit "$switched_off_status"
+}
+
+# The refusal for a switch that is off, in the words of the request.
+refuse_switched_off() {
+  if [[ $needed_switch == screen ]]; then
+    switched_off "the screen is switched off on this computer"
+  fi
+  switched_off "$not_done: input is switched off on this computer"
+}
+
+# The refusal when the switch cannot be told; REASON says why.
+cannot_tell() {
+  local switch_name='input is'
+  if [[ $needed_switch == screen ]]; then
+    switch_name='the screen is'
+  fi
+  switched_off "cannot tell whether $switch_name switched on on this computer ($1)"
+}
+
+# Sets link_name from the key the server used.
+identify_link() {
+  local auth_file=${SSH_USER_AUTH-}
+  if [[ -z $auth_file || -L $auth_file || ! -f $auth_file ]]; then
+    cannot_tell "the SSH server does not say which key was used: ExposeAuthInfo yes is required"
+  fi
+
+  # Exactly one line, "publickey TYPE BASE64", read with a length bound.
+  local first=''
+  local rest=''
+  {
+    IFS= read -r -n 9000 first
+    IFS= read -r -n 1 rest
+  } <"$auth_file"
+  if [[ -n $rest ]]; then
+    cannot_tell "more than one way of logging in was used"
+  fi
+  # The line is at most 9000 bytes (read above). No large {m,n} bound in
+  # the pattern: the C library expands those, which takes a second.
+  local auth_pattern='^publickey ([a-z0-9@.-]+) ([A-Za-z0-9+/]+={0,3})$'
+  if [[ ! $first =~ $auth_pattern ]] || ((${#BASH_REMATCH[1]} > 64 || ${#BASH_REMATCH[2]} < 16)); then
+    cannot_tell "the server did not log in with a key"
+  fi
+  local key="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+
+  local keys_file=${COMPANION_LINK_KEYS:-$HOME/.ssh/companion-link_authorized_keys}
+  if [[ -L $keys_file || ! -f $keys_file ]]; then
+    cannot_tell "no key file $keys_file"
+  fi
+
+  # The key line ends with " TYPE BASE64 companion-link:NAME". A line that
+  # starts with "#" is a comment, not a key. The marker is a literal string
+  # (quoted in the pattern), so nothing in it is a pattern character.
+  local marker=" $key companion-link:"
+  local line
+  local name
+  local found=''
+  local lines=0
+  while IFS= read -r line && ((lines < 1000)); do
+    lines=$((lines + 1))
+    if [[ $line =~ ^[[:space:]]*# || $line != *"$marker"* ]]; then
+      continue
+    fi
+    name=${line##*"$marker"}
+    if [[ ! $name =~ $link_name_pattern ]]; then
+      cannot_tell "the key's line does not end with companion-link:NAME"
+    fi
+    if [[ -n $found && $found != "$name" ]]; then
+      cannot_tell "the key has two link names"
+    fi
+    found=$name
+  done <"$keys_file"
+  if [[ -z $found ]]; then
+    cannot_tell "the key's line has no companion-link:NAME comment"
+  fi
+  link_name=$found
+}
+
+# Whether the switch this request needs is on now for link_name. Reads the
+# link's switch file (two lines, as `companion-link` writes them):
+#   screen on|off
+#   input off|session|until SECONDS-SINCE-1970
+# A missing file or directory means off. The clock is compared here, at
+# every request: an end time that has passed means off.
+check_switch() {
+  if [[ -z $needed_switch ]]; then
+    return
+  fi
+  local directory=$XDG_RUNTIME_DIR/companion-link
+  local permissions=$directory/permissions
+  local file=$permissions/$link_name
+  local place
+  for place in "$directory" "$permissions"; do
+    if [[ ! -e $place && ! -L $place ]]; then
+      refuse_switched_off
+    fi
+    if [[ -L $place || ! -d $place || ! -O $place ]]; then
+      cannot_tell "$place is not a directory of this user"
+    fi
+  done
+  if [[ ! -e $file && ! -L $file ]]; then
+    refuse_switched_off
+  fi
+  if [[ -L $file || ! -f $file || ! -O $file || ! -r $file ]]; then
+    cannot_tell "the switch file is not a readable file of this user"
+  fi
+
+  local screen_line=''
+  local input_line=''
+  local rest=''
+  if ! {
+    IFS= read -r -n 64 screen_line && IFS= read -r -n 64 input_line
+  } <"$file"; then
+    cannot_tell "the switch file is incomplete"
+  fi
+  { IFS= read -r _ && IFS= read -r _ && IFS= read -r -n 1 rest; } <"$file"
+  if [[ -n $rest ]]; then
+    cannot_tell "the switch file has more than two lines"
+  fi
+  if [[ ! $screen_line =~ ^screen\ (on|off)$ ]]; then
+    cannot_tell "the switch file's screen line is not understood"
+  fi
+  local screen=${BASH_REMATCH[1]}
+  if [[ ! $input_line =~ ^input\ (off|session|until\ ([1-9][0-9]{0,11}))$ ]]; then
+    cannot_tell "the switch file's input line is not understood"
+  fi
+  local input=${BASH_REMATCH[1]}
+  local until=${BASH_REMATCH[2]-}
+
+  if [[ $needed_switch == screen ]]; then
+    if [[ $screen != on ]]; then
+      refuse_switched_off
+    fi
+    return
+  fi
+  if [[ $input == off ]]; then
+    refuse_switched_off
+  fi
+  if [[ -n $until ]]; then
+    local now
+    printf -v now '%(%s)T' -1
+    if ((now >= until)); then
+      refuse_switched_off
+    fi
+  fi
+}
+
+link_name=''
+if [[ -n $needed_switch ]]; then
+  identify_link
+  check_switch
+fi
+
 readonly value_pattern='^[A-Za-z0-9_.:/=,+-]{1,200}$'
 
 # Read KEY=VALUE lines; take only the three names, only with plain values.
@@ -448,6 +718,10 @@ case "$request" in
     run_watched "$query_seconds" hyprctl -j monitors
     ;;
 
+  clients)
+    run_watched "$query_seconds" hyprctl -j clients
+    ;;
+
   screenshot)
     # One line of five numbers: a scale in (0, 1] and a rectangle of at
     # most 16384 pixels a side, whose image is at most 1280 pixels a side
@@ -478,6 +752,8 @@ case "$request" in
       refuse "invalid window"
     fi
     check_window_in_front "$window"
+    # The input may have been switched off while the window was checked.
+    check_switch
     run_watched "$return_seconds" wtype -k Return
     ;;
 
@@ -525,7 +801,153 @@ case "$request" in
 
     # Typing takes about 5 ms a character; allow four times that.
     check_window_in_front "$window"
+    check_switch
     run_watched "$((query_seconds + header / 50))" env LC_ALL="$locale_name" wtype -d 1 -- "$text"
+    ;;
+
+  key)
+    read_line window 18 "window"
+    if [[ ! $window =~ $window_pattern ]]; then
+      refuse "invalid window"
+    fi
+
+    # Zero to three different modifiers, each followed by "+", then one key
+    # from a fixed list. Each part becomes wtype arguments from this
+    # script's own table; the line itself is never passed on.
+    read_line keys 64 "keys"
+    modifier_pattern='(ctrl|shift|alt|super)'
+    key_pattern='([a-z0-9]|F[1-9]|F1[0-2]|Return|Tab|Escape|BackSpace|Delete|Insert|Home|End|Page_Up|Page_Down|Up|Down|Left|Right|space|minus|equal|comma|period|slash|semicolon|apostrophe|bracketleft|bracketright|backslash|grave)'
+    if [[ ! $keys =~ ^($modifier_pattern\+){0,3}$key_pattern$ ]]; then
+      refuse "invalid keys"
+    fi
+    key_name=${keys##*+}
+    press=()
+    release=()
+    seen=' '
+    remaining=${keys%"$key_name"}
+    while [[ -n $remaining ]]; do
+      modifier=${remaining%%+*}
+      remaining=${remaining#*+}
+      if [[ $seen == *" $modifier "* ]]; then
+        refuse "invalid keys"
+      fi
+      seen+="$modifier "
+      case "$modifier" in
+        ctrl) wtype_modifier=ctrl ;;
+        shift) wtype_modifier=shift ;;
+        alt) wtype_modifier=alt ;;
+        super) wtype_modifier=logo ;;
+        *) refuse "invalid keys" ;;
+      esac
+      press+=(-M "$wtype_modifier")
+      release=(-m "$wtype_modifier" "${release[@]}")
+    done
+
+    check_window_in_front "$window"
+    check_switch
+    run_watched "$return_seconds" wtype "${press[@]}" -k "$key_name" "${release[@]}"
+    ;;
+
+  click)
+    read_line window 18 "window"
+    if [[ ! $window =~ $window_pattern ]]; then
+      refuse "invalid window"
+    fi
+
+    # A point of the screen in logical pixels: two integers without leading
+    # zeros (bash would read those as octal), possibly negative (a monitor
+    # left of or above the first).
+    read_line point 13 "point"
+    coordinate='(0|-?[1-9][0-9]{0,4})'
+    if [[ ! $point =~ ^$coordinate\ $coordinate$ ]]; then
+      refuse "invalid point"
+    fi
+    x=${BASH_REMATCH[1]}
+    y=${BASH_REMATCH[2]}
+
+    # The pointer helper lives beside this script (README.md, "Installing
+    # the pointer helper"): its path never comes from the request.
+    pointer_helper=${BASH_SOURCE[0]%/*}/companion-link-pointer
+    if [[ $pointer_helper != /* || ! -f $pointer_helper || ! -x $pointer_helper ]]; then
+      printf 'companion-link: not clicked: no pointer helper on this computer (companion-link-pointer beside the entry script)\n' >&2
+      exit "$other_window_status"
+    fi
+
+    # The window named must be in front, the keyboard not taken (a lock
+    # screen or an exclusive layer would receive the click), and the point
+    # inside that window.
+    check_window_in_front "$window"
+    read_front_rectangle "$window"
+    if ((x < front_x || y < front_y || x >= front_x + front_width || y >= front_y + front_height)); then
+      printf 'companion-link: not clicked: the point is outside the window\n' >&2
+      exit "$other_window_status"
+    fi
+
+    # Fails early, before the pointer moves, without the virtual-pointer
+    # protocol.
+    output=$(query_output "$pointer_helper" --check)
+    status=$?
+    if ((status == stopped_status)); then
+      exit "$stopped_status"
+    fi
+    if ((status != 0)); then
+      printf 'companion-link: not clicked: the pointer helper cannot click on this desktop\n' >&2
+      exit "$other_window_status"
+    fi
+
+    # Hyprland 0.56 takes the move as Lua. The numbers in it are printed
+    # here from bash integers (%d), never copied from the input.
+    printf -v move_lua 'hl.dsp.cursor.move({ x = %d, y = %d })' "$x" "$y"
+    output=$(query_output hyprctl dispatch "$move_lua")
+    status=$?
+    if ((status == stopped_status)); then
+      exit "$stopped_status"
+    fi
+    if ((status != 0)) || [[ ${output%$'\n'} != ok ]]; then
+      printf 'companion-link: not clicked: the pointer could not be moved\n' >&2
+      exit "$other_window_status"
+    fi
+
+    # The pointer must be exactly there, and the window still in front.
+    output=$(query_output hyprctl -j cursorpos)
+    status=$?
+    if ((status == stopped_status)); then
+      exit "$stopped_status"
+    fi
+    pointer_x=''
+    pointer_y=''
+    while IFS= read -r line; do
+      if [[ $line =~ ^[[:space:]]*\"x\":[[:space:]]*(-?[0-9]{1,6}),?$ ]]; then
+        pointer_x=$(decimal "${BASH_REMATCH[1]}")
+      elif [[ $line =~ ^[[:space:]]*\"y\":[[:space:]]*(-?[0-9]{1,6}),?$ ]]; then
+        pointer_y=$(decimal "${BASH_REMATCH[1]}")
+      fi
+    done <<<"$output"
+    if ((status != 0)) || [[ $pointer_x != "$x" || $pointer_y != "$y" ]]; then
+      printf 'companion-link: not clicked: the pointer is not where it was moved\n' >&2
+      exit "$other_window_status"
+    fi
+    check_window_in_front "$window"
+    check_switch
+    run_watched "$return_seconds" "$pointer_helper" --left
+    ;;
+
+  focus)
+    read_line window 18 "window"
+    # At most 15 hex digits, so the address fits a positive bash integer.
+    if [[ ! $window =~ ^0x[0-9a-fA-F]{1,15}$ ]]; then
+      refuse "invalid window"
+    fi
+    address_number=$((16#${window#0x}))
+    if ((address_number == 0)); then
+      refuse "invalid window"
+    fi
+    # Hyprland 0.56 takes the focus change as Lua. The address in it is
+    # printed here from a bash integer (0x%x: lower-case hex digits only),
+    # never copied from the input.
+    printf -v focus_lua 'hl.dsp.focus({ window = "address:0x%x" })' "$address_number"
+    check_switch
+    run_watched "$query_seconds" hyprctl dispatch "$focus_lua"
     ;;
 esac
 

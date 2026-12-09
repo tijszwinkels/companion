@@ -10,15 +10,28 @@
  */
 import type { BridgeTool } from '../bridge-tools.ts';
 import { desktopTools } from './desktop/desktop-tools.ts';
+import { linkedDesktopTools, type LinkedDesktopConnection } from './desktop/linked-tools.ts';
 import { openRigTools } from './openrig/openrig-tools.ts';
 import type { ClaudeToolSettings } from './settings.ts';
 import { ContentStore } from './web/content-store.ts';
 import { webTools } from './web/web-tools.ts';
 
-export function parityTools(settings: ClaudeToolSettings): BridgeTool[] {
+/**
+ * `linkedDesktop`: the turn's session-tool lease when the listener announced
+ * the `linked-desktop` capability; absent otherwise. The desktop group with
+ * `linkedDevice` acts through it, and offers nothing without it.
+ */
+export function parityTools(
+  settings: ClaudeToolSettings,
+  linkedDesktop?: LinkedDesktopConnection,
+): BridgeTool[] {
   const tools: BridgeTool[] = [];
 
-  if (settings.desktop) {
+  if (settings.desktop?.linkedDevice === true) {
+    if (linkedDesktop) {
+      tools.push(...linkedDesktopTools({ connection: linkedDesktop }));
+    }
+  } else if (settings.desktop) {
     tools.push(...desktopTools({ pointerHelper: settings.desktop.pointerHelper }));
   }
 

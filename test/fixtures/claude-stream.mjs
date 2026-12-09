@@ -573,6 +573,19 @@ async function answer(message) {
   }
 
   // A verified turn whose answer takes `variant` milliseconds.
+  if (scenario === 'desktop') {
+    // Runs the real MCP bridge from the turn's --mcp-config, as Claude Code
+    // does, and calls the desktop tools through it: list, screenshot,
+    // focus, click, type and keys, each with the values the previous answer
+    // gave. Every tool result goes to desktop-tools.json in the working
+    // directory (the agent directory), for the test to read.
+    const results = await desktopTools();
+    writeFileSync('desktop-tools.json', JSON.stringify(results));
+    streamText('msg_answer', [`desktop tools: ${results.length} calls`]);
+    success();
+    return;
+  }
+
   if (scenario === 'slow') {
     await new Promise((resolve) => setTimeout(resolve, Number(variant)));
     streamText('msg_answer', ['## Answer\n**42**']);
@@ -597,4 +610,97 @@ async function answer(message) {
 
   streamText('msg_answer', ['## Ans', 'wer\n**42**']);
   success();
+}
+
+/**
+ * The `desktop` scenario: the real bridge process, spoken to as Claude Code
+ * does (newline-delimited JSON-RPC on its standard input and output).
+ */
+async function desktopTools() {
+  const child = spawn(bridge.command, bridge.args, {
+    env: { ...process.env, ...bridge.env },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  let buffered = '';
+  const waiting = new Map();
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buffered += chunk;
+    let newline = buffered.indexOf('\n');
+    while (newline >= 0) {
+      const message = JSON.parse(buffered.slice(0, newline));
+      buffered = buffered.slice(newline + 1);
+      waiting.get(message.id)?.(message);
+      newline = buffered.indexOf('\n');
+    }
+  });
+  let next = 1;
+  const request = (method, params) =>
+    new Promise((resolve) => {
+      const id = next++;
+      waiting.set(id, resolve);
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+  const listed = await request('tools/list', {});
+  const results = [{ tool: 'tools/list', names: listed.result.tools.map((tool) => tool.name) }];
+
+  const call = async (name, args) => {
+    // Claude Code names its tool-use ID in _meta, as the bridge requires.
+    const answer = await request('tools/call', {
+      name,
+      arguments: args,
+      _meta: { 'claudecode/toolUseId': `toolu_desktop_${next}` },
+    });
+    const content = answer.result?.content ?? [];
+    const text = content.filter((block) => block.type === 'text').map((block) => block.text);
+    const images = content.filter((block) => block.type === 'image').length;
+    const entry = {
+      tool: name,
+      isError: answer.result?.isError === true,
+      text: text.join('\n'),
+      images,
+    };
+    results.push(entry);
+    return entry;
+  };
+
+  if (results[0].names.includes('list_windows')) {
+    const list = await call('list_windows', {});
+    const shot = await call('screenshot_active_window', {});
+    let address = '0x5a5a5a5a';
+    let region = '100,80 800x600';
+    try {
+      const described = JSON.parse(shot.text);
+      address = described.address;
+      region = described.region;
+    } catch {
+      // Refused: the values of the stand-in's default window are used.
+    }
+    let pid = 4242;
+    try {
+      pid = JSON.parse(list.text).windows[0].pid;
+    } catch {
+      // Refused, as above.
+    }
+    await call('focus_window', {
+      window_address: address,
+      expected_app: 'stand-in-editor',
+      expected_pid: pid,
+    });
+    await call('click_active_window', {
+      x: 10,
+      y: 20,
+      window_address: address,
+      expected_region: region,
+    });
+    await call('type_text_active_window', { text: 'typed by the agent', window_address: address });
+    await call('press_keys_active_window', { keys: 'ctrl+l', window_address: address });
+  }
+
+  child.stdin.end();
+  await new Promise((resolve) => child.once('close', resolve));
+  return results;
 }

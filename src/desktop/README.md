@@ -1185,9 +1185,9 @@ reach the conversation the tab shows.
 
 `npm start -- --headless --linked-desktop HOST` runs the listener without a
 desktop, as above, and uses another computer's desktop (the **device**, for
-example the user's laptop) for two things: the screenshot of the window in
-front at the end of speech, and typing dictated text into the application
-in front. The device holds one SSH connection to the server, with a reverse
+example the user's laptop): the screenshot of the window in front at the
+end of speech, typing dictated text into the application in front, and,
+when switched on, desktop tools for Claude Code agents (below). The device holds one SSH connection to the server, with a reverse
 forward of its SSH port; the listener reaches the device only through that
 forward, with a key that may run only the device's entry script. Setting up
 the device, switching access off and removing it are described in the
@@ -1213,6 +1213,18 @@ text. Details and the reasoning are in the
 The listener's local typing with a desktop uses the same active-window
 check and has the same limit.
 
+**The switches (on the device).** The person at the device decides what
+each linked server may do, with the `companion-link` command there: `screen`
+(on or off; every request that looks) and `input` (off, or on until a clock
+time or logout; every request that acts). Nothing is on at the start, and
+everything is off again after logout or a restart (the switches live in the
+session's runtime directory). The device's entry script checks the switch a
+request needs at every request, for the server whose key logged in (each
+server's key line names its link, `companion-link:NAME`), and refuses with
+exit status 77 and the switch named. The server cannot change the switches
+and learns them only by asking. Details:
+[the guide](../../integrations/linked-desktop/README.md#the-switches).
+
 **Supported configuration.** The link relies on a short list of SSH settings
 on the device and the server (both SSH servers and both Host entries),
 listed in the guide's "Supported configuration", with a short checklist
@@ -1231,21 +1243,41 @@ device is not connected (reason)`) and shows where the browser already shows
 refusals: the Activity entry of a refused "insert …" or "enter …". There is
 no other new interface.
 
-| Ability                                | Without a desktop                               | Linked, connected: what the user sees / an agent gets                                                                            | Linked, not connected                                                                        |
-| -------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| Screenshot at the end of speech        | None; Activity names no application             | The device's window in front; Activity names its application. A conversation started by speech gets it attached, as on a desktop | None, as without a desktop; the log says "No screenshot: the linked device is not connected" |
-| "insert …"                             | "Not typed: … runs without a desktop" (Skipped) | Typed into the device's window in front (`SEND_TEXT_TO_APPLICATION`), Sent                                                       | "Not typed: the linked device is not connected" (`TYPING_WITHOUT_LINK`, Skipped)             |
-| "enter …"                              | The same                                        | Typed, then Enter (`ENTER_TEXT_TO_APPLICATION`), Sent                                                                            | The same as "insert …"                                                                       |
-| Plain words, no intent model (default) | A message to the conversation the tab shows     | The same (never typed), with the device's application in Activity                                                                | As without a desktop                                                                         |
-| Plain words, `--intent-model`          | The model decides, without a screenshot         | The model decides among this mode's intents, typing included, with the device's screenshot and the desktop's prompt              | As without a desktop                                                                         |
-| `paste`, `submit-utterance`            | Refused ("… cannot type into applications.")    | Refused, unchanged: desktop-only actions that no browser can send                                                                | Refused, unchanged                                                                           |
-| Spoken labels ("label previous …")     | Skipped                                         | Skipped, unchanged                                                                                                               | Skipped                                                                                      |
-| Everything else                        | As in the table above                           | As without a desktop                                                                                                             | As without a desktop                                                                         |
+| Ability                                | Without a desktop                               | Linked, connected: what the user sees / an agent gets                                                                                                                                                                                                                                                                                                           | Linked, not connected                                                                        |
+| -------------------------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Screenshot at the end of speech        | None; Activity names no application             | The device's window in front; Activity names its application. A conversation started by speech gets it attached, as on a desktop                                                                                                                                                                                                                                | None, as without a desktop; the log says "No screenshot: the linked device is not connected" |
+| "insert …"                             | "Not typed: … runs without a desktop" (Skipped) | Typed into the device's window in front (`SEND_TEXT_TO_APPLICATION`), Sent                                                                                                                                                                                                                                                                                      | "Not typed: the linked device is not connected" (`TYPING_WITHOUT_LINK`, Skipped)             |
+| "enter …"                              | The same                                        | Typed, then Enter (`ENTER_TEXT_TO_APPLICATION`), Sent                                                                                                                                                                                                                                                                                                           | The same as "insert …"                                                                       |
+| Switches on the device                 | —                                               | Screen off: no screenshot (the log says "the screen is switched off on the linked device"); "insert …"/"enter …" then "Not typed: the screen is switched off on the linked device" (`TYPING_SCREEN_SWITCHED_OFF`, Skipped). Screen on, input off: "Not typed: input is switched off on the linked device" (`TYPING_INPUT_SWITCHED_OFF`, Skipped), nothing typed | As not connected                                                                             |
+| Plain words, no intent model (default) | A message to the conversation the tab shows     | The same (never typed), with the device's application in Activity                                                                                                                                                                                                                                                                                               | As without a desktop                                                                         |
+| Plain words, `--intent-model`          | The model decides, without a screenshot         | The model decides among this mode's intents, typing included, with the device's screenshot and the desktop's prompt                                                                                                                                                                                                                                             | As without a desktop                                                                         |
+| `paste`, `submit-utterance`            | Refused ("… cannot type into applications.")    | Refused, unchanged: desktop-only actions that no browser can send                                                                                                                                                                                                                                                                                               | Refused, unchanged                                                                           |
+| Spoken labels ("label previous …")     | Skipped                                         | Skipped, unchanged                                                                                                                                                                                                                                                                                                                                              | Skipped                                                                                      |
+| Everything else                        | As in the table above                           | As without a desktop                                                                                                                                                                                                                                                                                                                                            | As without a desktop                                                                         |
 
-What an agent gets is unchanged apart from the screenshot: a conversation
-started by speech while connected gets the device's screenshot and window
-as with a desktop; follow-ups carry none, as on a desktop. The agents'
-desktop tools, panel browser and pop-out windows stay absent.
+A conversation started by speech while connected gets the device's
+screenshot and window as with a desktop; follow-ups carry none, as on a
+desktop. The panel browser and pop-out windows stay absent.
+
+**Desktop tools for agents.** With `"desktop": { "linkedDevice": true }` in
+the agent directory's `claude-tools.json`, every Claude Code turn of a
+listener with a link gets six tools that act on the device:
+`list_windows`, `focus_window`, `screenshot_active_window`,
+`click_active_window` (the local desktop group's names, schemas and checks)
+and `type_text_active_window`, `press_keys_active_window`. The bridge sends
+each call to the listener's session-tool endpoint (method `linked-desktop`,
+the turn's lease; announced by the lease capability `linked-desktop` only
+when the listener has a link); the listener checks it
+(`src/linked-desktop/agent-requests.ts`) and carries it through its one
+link (`agent-service.ts`). The bridge opens no connection to the device. A
+call ends with the link request's own bound, the turn's end, or the bridge
+giving up; the device stops its program when the request's input ends. The
+agent gets, as a failed tool result: the device's reason; "switched off on
+this computer" with the `companion-link allow …` command and "do not
+retry"; "the linked device is not connected … Do not retry in a loop"; or,
+when the link was lost during an action, that it may or may not have
+happened. Without `linkedDevice`, or without a link, nothing changes. Pi
+conversations do not get these tools.
 
 **When the link fails.** Every request through the link has a time bound:
 the caller's (five seconds for the screenshot, the length-aware typing
@@ -1276,14 +1308,19 @@ into one string that a shell on the device parses, and dictated text and
 window titles are untrusted. So:
 
 1. The SSH command is always exactly one fixed word: `hold`, `activewindow`,
-   `monitors`, `screenshot`, `type` or `key-return`
-   (`src/linked-desktop/requests.ts`, `ssh-arguments.ts`). The host is a
-   checked `Host` name from `~/.ssh/config`.
+   `monitors`, `clients`, `screenshot`, `type`, `key-return`, `key`, `click`
+   or `focus` (`src/linked-desktop/requests.ts`, `agent-requests.ts`,
+   `ssh-arguments.ts`). The host is a checked `Host` name from
+   `~/.ssh/config`.
 2. Every value goes on standard input: the screenshot's scale and rectangle
    as one line of numbers (bounded: at most 1280 pixels a side after
-   scaling); for typing and Return first the address of the window they
-   are for, then the text as its byte count on one line and exactly those
-   bytes (at most 64 KiB, valid UTF-8, no control characters).
+   scaling); for every request that acts first the address of the window it
+   is for, then for typing the text as its byte count on one line and
+   exactly those bytes (at most 64 KiB, valid UTF-8, no control
+   characters), for a key one name from a fixed list (`ctrl+l`), for a click
+   a point as two integers. The device never puts a received byte into Lua:
+   the focus and pointer-move Lua is printed by the entry script from
+   numbers it holds.
 3. The listener refuses any other program or argument shape before
    anything is sent; the device's entry script
    (`integrations/linked-desktop/companion-link-entry`) checks the word and
@@ -1329,7 +1366,13 @@ silent; time bounds, cancellation, no process left after stop or a crash),
 `linked-desktop-service.test.ts` (the service file's command line as a real
 reverse forward with the guide's server key line) and
 `linked-desktop-listener.test.ts` (the real listener and gateway with a
-browser-style stream). The device is a stand-in
+browser-style stream), `linked-desktop-switches.test.ts` (request × switch
+state, which server asks, the `companion-link` command, two links through a
+real sshd), `linked-desktop-agent-requests.test.ts` (the agents' request
+words on both sides, hostile values), `linked-desktop-agent-tools.test.ts`
+(each tool × switch state × link state, through the real endpoint and link)
+and `linked-desktop-agent-turn.test.ts` (speech and an agent turn whose
+synthetic Claude Code runs the real bridge, end to end). The device is a stand-in
 (`test/linked-desktop-rig.ts`) behind a private OpenSSH server started by
 the test, with a relay that stands in for the forward and can be cut,
 silenced and restored.

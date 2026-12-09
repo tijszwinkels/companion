@@ -14,7 +14,9 @@
  * (TypingThroughLink) run their programs through the link, and need the
  * device's screenshot taken at the end of speech. A frame without one (the link was down) goes to
  * TypingWithoutLink, which refuses with the reason. The two typing
- * processors are the only ones here that read a screenshot.
+ * processors are the only ones here that read a screenshot. Two more
+ * processors only name an outcome in Activity, a switch that is off on the
+ * device (SwitchedOffOutcome); the router never chooses them.
  */
 
 import type { Activity } from '../../core/activity.ts';
@@ -34,6 +36,7 @@ import { PopOutSession } from '../pop-out-session.ts';
 import { SendTextToApplication } from '../send-text-to-application.ts';
 import { TypingThroughLink } from '../linked/typing-through-link.ts';
 import { TypingWithoutLink } from '../linked/typing-without-link.ts';
+import { SwitchedOffOutcome } from '../linked/switched-off-outcome.ts';
 import { QuickQuestion } from '../quick-question.ts';
 import { StartClaudeCodeSession } from '../start-claude-code-session.ts';
 import { StartCodingAgentSession } from '../start-coding-agent-session.ts';
@@ -67,7 +70,9 @@ export function subscribeHeadlessProcessors(
     const enter = new EnterTextToApplication(log, preview, undefined, activity);
     new TypingThroughLink(send, false, link, log, activity).subscribe(router);
     new TypingThroughLink(enter, true, link, log, activity).subscribe(router);
-    new TypingWithoutLink(log, activity).subscribe(router);
+    new TypingWithoutLink(log, activity, link).subscribe(router);
+    new SwitchedOffOutcome('input', log, activity).subscribe(router);
+    new SwitchedOffOutcome('screen', log, activity).subscribe(router);
   } else {
     new TypingWithoutDesktop(log, activity).subscribe(router);
   }

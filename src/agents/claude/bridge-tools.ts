@@ -87,8 +87,15 @@ export function bridgeTools(
     }
   }
 
-  // Equivalents of the user's Pi extension tools, only as configured.
-  tools.push(...parityTools(toolSettings));
+  // Equivalents of the user's Pi extension tools, only as configured. The
+  // desktop tools of a linked desktop reach the device through the session
+  // tools' lease, and only when the listener announced that it can.
+  const session = connections.sessionTools;
+  const linkedDesktop =
+    session && session.capabilities?.includes('linked-desktop') === true
+      ? { endpoint: session.endpoint, token: session.token }
+      : undefined;
+  tools.push(...parityTools(toolSettings, linkedDesktop));
 
   return tools;
 }

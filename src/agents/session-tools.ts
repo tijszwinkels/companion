@@ -32,7 +32,14 @@ const focus = Type.Optional(
  * only when the listener positively announced it; absent or unknown values
  * mean an older listener, which keeps exactly its original tools.
  */
-export const sessionToolCapabilities = ['browser-open', 'self-wakes', 'session-present'] as const;
+export const sessionToolCapabilities = [
+  'browser-open',
+  'self-wakes',
+  'session-present',
+  // Desktop tools that act on a linked device through this listener's link
+  // (Claude Code bridge only: src/agents/claude/parity/desktop/linked-tools.ts).
+  'linked-desktop',
+] as const;
 export type SessionToolCapability = (typeof sessionToolCapabilities)[number];
 
 /** Parse the announced capabilities; anything unrecognised is ignored. */

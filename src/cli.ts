@@ -34,6 +34,7 @@ import { ClaudeCodeBackend } from './agents/claude/claude-backend.ts';
 import { AgentChoiceIntents } from './agents/choice-intents.ts';
 import { ActiveWindowSensor } from './sensors/screen/sensor.ts';
 import { LinkedScreenSensor } from './sensors/screen/linked-sensor.ts';
+import { serveAgentDesktopRequest } from './linked-desktop/agent-service.ts';
 import { DesktopLink } from './linked-desktop/link.ts';
 import { checkHostAlias } from './linked-desktop/ssh-arguments.ts';
 import { Transcriber } from './sensors/audio/transcriber.ts';
@@ -471,6 +472,13 @@ Other dictation never presses Enter. Start inside your Hyprland desktop session.
             log: (detail) => log('link', detail),
           });
           await link.start();
+
+          // The agents' desktop tools reach the device through this same
+          // link, never through a connection of their own.
+          const agentLink = link;
+          agents.setLinkedDesktopHost((call, signal) =>
+            serveAgentDesktopRequest(agentLink, call, signal),
+          );
         }
 
         const speech = await startHeadlessSpeech({

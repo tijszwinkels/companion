@@ -81,6 +81,13 @@ import {
   type SessionEvent,
   type PreviousSession,
 } from './types.ts';
+import type { AgentDesktopReply } from '../linked-desktop/agent-service.ts';
+
+/** Serves one call of the agents' desktop tools through the linked desktop's link. */
+export type LinkedDesktopHost = (
+  call: Record<string, unknown>,
+  signal: AbortSignal,
+) => Promise<AgentDesktopReply>;
 
 /**
  * The desktop runtime's side of the shared unread mark: which conversations
@@ -268,6 +275,8 @@ export class AgentSessions implements InspectableModule {
   private browserHost?: AgentBrowserHost;
   // ... and the native panel's pop-out conversation windows.
   private presentationHost?: AgentPresentationHost;
+  /** The linked desktop's handler for the agents' desktop tools, if any. */
+  private linkedDesktopHost?: LinkedDesktopHost;
   // ... and knows which conversations a connection shows on a visible page,
   // which decides whether a completed turn leaves the conversation unread.
   private viewers?: ConversationViewers;
@@ -371,7 +380,23 @@ export class AgentSessions implements InspectableModule {
       browserOpen: (request, signal) => this.browserOpenFromAgent(request, signal),
       presentationAvailable: () => this.presentationHost?.available() === true,
       present: (request, signal) => this.presentFromAgent(request, signal),
+      linkedDesktopAvailable: () => this.linkedDesktopHost !== undefined,
+      linkedDesktop: (call, signal) => {
+        if (!this.linkedDesktopHost) {
+          throw Error('This Companion has no linked desktop');
+        }
+        return this.linkedDesktopHost(call, signal);
+      },
     });
+  }
+
+  /**
+   * Install (or clear) the linked desktop's handler for the agents' desktop
+   * tools (`--headless --linked-desktop`). With one, every new turn's lease
+   * announces the `linked-desktop` capability.
+   */
+  setLinkedDesktopHost(host: LinkedDesktopHost | undefined): void {
+    this.linkedDesktopHost = host;
   }
 
   /** Install (or clear) the UI connection that can hold composer drafts. */

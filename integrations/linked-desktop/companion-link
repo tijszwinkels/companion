@@ -1,0 +1,376 @@
+#!/usr/bin/env bash
+# companion-link: the switches of the linked desktop on this computer (the
+# device). See README.md beside this file, "The switches".
+#
+# SECURITY BOUNDARY. Every line of this file is part of it: it is the only
+# way to change what a Companion server may do on this computer.
+#
+#   companion-link [NAME] allow screen
+#   companion-link [NAME] allow input 15m|1h|8h|session
+#   companion-link [NAME] deny screen|input|all
+#   companion-link [NAME] status
+#
+# NAME is a link: one Companion server, known on this computer by its key
+# line in ~/.ssh/companion-link_authorized_keys, which ends with the comment
+# "companion-link:NAME". NAME may be left out when there is exactly one
+# link. With several links, `deny` without a NAME switches off every link
+# (the safe direction) and `status` lists every link; `allow` then needs a
+# NAME.
+#
+# Two switches per link:
+#   screen  on or off: every request that looks (the window in front, the
+#           monitors, the list of windows, screenshots)
+#   input   off, until a clock time (15 minutes, 1 hour or 8 hours from
+#           now), or until logout ("session"): every request that acts
+#           (typing, keys, clicks, bringing a window to the front)
+# There is no "always": the switches live in the session's runtime
+# directory, $XDG_RUNTIME_DIR/companion-link/permissions/NAME, which is
+# emptied at logout and at a restart. Nothing is on at the start.
+#
+# Each change rewrites the link's file in one step (a new file, then a
+# rename), under a lock, so the entry script (companion-link-entry) reads
+# either the old or the new switches, never half of them. The entry script
+# compares the end time with the clock at every request: nothing runs in the
+# background, and nothing needs to switch input off when the time is up.
+#
+# `status` prints one line per link, for people and status bars:
+#   NAME: off
+#   NAME: screen
+#   NAME: screen, input until 14:30
+#   NAME: input until logout
+#   NAME: cannot tell (REASON)
+#
+# Exit status: 0 done, 64 wrong arguments, 1 anything else (nothing was
+# changed then).
+
+set -u
+umask 077
+export LC_ALL=C
+
+readonly usage_status=64
+readonly link_name_pattern='^[a-z0-9][a-z0-9-]{0,31}$'
+readonly keys_file=${COMPANION_LINK_KEYS:-$HOME/.ssh/companion-link_authorized_keys}
+
+usage() {
+  if [[ -n ${1-} ]]; then
+    printf 'companion-link: %s\n' "$1" >&2
+  fi
+  cat >&2 <<'EOF'
+usage: companion-link [NAME] allow screen
+       companion-link [NAME] allow input 15m|1h|8h|session
+       companion-link [NAME] deny screen|input|all
+       companion-link [NAME] status
+EOF
+  exit "$usage_status"
+}
+
+fail() {
+  printf 'companion-link: %s\n' "$1" >&2
+  exit 1
+}
+
+# ---------------------------------------------------------------------------
+# The links: the names in the key file's "companion-link:NAME" comments, in
+# the order of the file, each once. Lines that start with "#" are comments.
+
+links=()
+read_links() {
+  if [[ ! -f $keys_file ]]; then
+    fail "no key file $keys_file (see README.md, Installation)"
+  fi
+  local line
+  local name
+  local known=' '
+  while IFS= read -r line; do
+    if [[ $line =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    if [[ $line =~ [[:space:]]companion-link:([^[:space:]]*)$ ]]; then
+      name=${BASH_REMATCH[1]}
+      if [[ ! $name =~ $link_name_pattern ]]; then
+        fail "the key file names an invalid link: companion-link:${name:0:40}"
+      fi
+      if [[ $known != *" $name "* ]]; then
+        links+=("$name")
+        known+="$name "
+      fi
+    fi
+  done <"$keys_file"
+  if ((${#links[@]} == 0)); then
+    fail "no link in $keys_file: each server's key line must end with companion-link:NAME"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# The arguments.
+
+name=''
+case "${1-}" in
+  allow | deny | status) ;;
+  '' | -h | --help | help) usage ;;
+  *)
+    name=$1
+    shift
+    if [[ ! $name =~ $link_name_pattern ]]; then
+      usage "invalid link name: ${name:0:40}"
+    fi
+    ;;
+esac
+
+verb=${1-}
+what=${2-}
+duration=${3-}
+case "$verb" in
+  allow)
+    case "$what" in
+      screen)
+        if (($# != 2)); then
+          usage
+        fi
+        ;;
+      input)
+        if (($# != 3)); then
+          usage "allow input needs a duration: 15m, 1h, 8h or session"
+        fi
+        case "$duration" in
+          15m | 1h | 8h | session) ;;
+          *) usage "allow input needs a duration: 15m, 1h, 8h or session" ;;
+        esac
+        ;;
+      *) usage ;;
+    esac
+    ;;
+  deny)
+    if (($# != 2)); then
+      usage
+    fi
+    case "$what" in
+      screen | input | all) ;;
+      *) usage ;;
+    esac
+    ;;
+  status)
+    if (($# != 1)); then
+      usage
+    fi
+    ;;
+  *) usage ;;
+esac
+
+read_links
+
+# The links this command acts on.
+targets=()
+if [[ -n $name ]]; then
+  known=''
+  for link in "${links[@]}"; do
+    if [[ $link == "$name" ]]; then
+      known=yes
+    fi
+  done
+  if [[ -z $known ]]; then
+    fail "no link named $name in $keys_file (links: ${links[*]})"
+  fi
+  targets=("$name")
+elif ((${#links[@]} == 1)) || [[ $verb != allow ]]; then
+  targets=("${links[@]}")
+else
+  fail "several links (${links[*]}): name one, for example: companion-link ${links[0]} allow $what${duration:+ $duration}"
+fi
+
+# ---------------------------------------------------------------------------
+# The runtime directory, as the entry script finds it: the session's
+# XDG_RUNTIME_DIR when it is a directory of this user, otherwise
+# /run/user/UID.
+
+runtime=${XDG_RUNTIME_DIR-}
+if [[ -z $runtime || ! -d $runtime || ! -O $runtime ]]; then
+  runtime=/run/user/$(id -u)
+fi
+if [[ ! -d $runtime || ! -O $runtime ]]; then
+  fail "no runtime directory of this user (are you logged in?)"
+fi
+directory=$runtime/companion-link
+permissions=$directory/permissions
+
+# ---------------------------------------------------------------------------
+# One link's switches. read_switches sets screen (on|off), input (off|
+# session|until) and until (seconds since 1970, for "until"), or
+# problem (why they cannot be told). An end time that has passed reads as
+# off.
+
+read_switches() {
+  local file=$permissions/$1
+  screen=off
+  input=off
+  until=''
+  problem=''
+  if [[ ! -e $directory && ! -L $directory ]] || [[ ! -e $permissions && ! -L $permissions ]]; then
+    return
+  fi
+  if [[ -L $directory || ! -d $directory || ! -O $directory || -L $permissions || ! -d $permissions || ! -O $permissions ]]; then
+    problem="$permissions is not a directory of this user"
+    return
+  fi
+  if [[ ! -e $file && ! -L $file ]]; then
+    return
+  fi
+  if [[ -L $file || ! -f $file || ! -O $file || ! -r $file ]]; then
+    problem="the switch file is not a readable file of this user"
+    return
+  fi
+
+  local screen_line=''
+  local input_line=''
+  local rest=''
+  if ! { IFS= read -r -n 64 screen_line && IFS= read -r -n 64 input_line; } <"$file"; then
+    problem="the switch file is incomplete"
+    return
+  fi
+  { IFS= read -r _ && IFS= read -r _ && IFS= read -r -n 1 rest; } <"$file"
+  if [[ -n $rest ]]; then
+    problem="the switch file has more than two lines"
+    return
+  fi
+  if [[ ! $screen_line =~ ^screen\ (on|off)$ ]]; then
+    problem="the switch file's screen line is not understood"
+    return
+  fi
+  local screen_value=${BASH_REMATCH[1]}
+  if [[ ! $input_line =~ ^input\ (off|session|until\ ([1-9][0-9]{0,11}))$ ]]; then
+    problem="the switch file's input line is not understood"
+    return
+  fi
+  screen=$screen_value
+  input=${BASH_REMATCH[1]%% *}
+  until=${BASH_REMATCH[2]-}
+
+  local now
+  printf -v now '%(%s)T' -1
+  if [[ $input == until ]] && ((now >= until)); then
+    input=off
+    until=''
+  fi
+}
+
+# One status line for a link.
+status_line() {
+  local link=$1
+  read_switches "$link"
+  if [[ -n $problem ]]; then
+    printf '%s: cannot tell (%s)\n' "$link" "$problem"
+    return
+  fi
+  local parts=()
+  if [[ $screen == on ]]; then
+    parts+=(screen)
+  fi
+  if [[ $input == session ]]; then
+    parts+=("input until logout")
+  elif [[ $input == until ]]; then
+    local clock
+    printf -v clock '%(%H:%M)T' "$until"
+    parts+=("input until $clock")
+  fi
+  if ((${#parts[@]} == 0)); then
+    printf '%s: off\n' "$link"
+    return
+  fi
+  local joined=${parts[0]}
+  local part
+  for part in "${parts[@]:1}"; do
+    joined+=", $part"
+  done
+  printf '%s: %s\n' "$link" "$joined"
+}
+
+if [[ $verb == status ]]; then
+  for link in "${targets[@]}"; do
+    status_line "$link"
+  done
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# A change: make the directories (this user's only), take the lock, read
+# the link's switches, change one of them, and write the file in one step.
+
+for place in "$directory" "$permissions"; do
+  if [[ ! -e $place && ! -L $place ]]; then
+    mkdir -m 700 -- "$place" || fail "cannot create $place"
+  fi
+  if [[ -L $place || ! -d $place || ! -O $place ]]; then
+    fail "$place is not a directory of this user"
+  fi
+done
+
+if ! command -v flock >/dev/null 2>&1; then
+  fail "flock (util-linux) is required"
+fi
+# The lock file's name cannot be a link's name (it starts with a dot).
+exec 9>>"$permissions/.lock" || fail "cannot open the lock file"
+if ! flock -w 5 9; then
+  fail "another companion-link is still changing the switches"
+fi
+
+now=''
+printf -v now '%(%s)T' -1
+
+for link in "${targets[@]}"; do
+  read_switches "$link"
+  # Switches that cannot be told are rewritten from "off": a change only
+  # ever starts from the safe state.
+  if [[ -n $problem ]]; then
+    screen=off
+    input=off
+    until=''
+  fi
+
+  case "$verb $what" in
+    'allow screen') screen=on ;;
+    'deny screen') screen=off ;;
+    'deny input')
+      input=off
+      until=''
+      ;;
+    'deny all')
+      screen=off
+      input=off
+      until=''
+      ;;
+    'allow input')
+      case "$duration" in
+        15m) until=$((now + 15 * 60)) ;;
+        1h) until=$((now + 60 * 60)) ;;
+        8h) until=$((now + 8 * 60 * 60)) ;;
+        session) until='' ;;
+      esac
+      if [[ $duration == session ]]; then
+        input=session
+      else
+        input=until
+      fi
+      ;;
+  esac
+
+  input_value=$input
+  if [[ $input == until ]]; then
+    input_value="until $until"
+  fi
+
+  # A new file beside the old one (mode 0600 from mktemp), then a rename,
+  # which replaces the old file in one step.
+  draft=$(mktemp "$permissions/.$link.XXXXXX") || fail "cannot write the switches of $link"
+  if ! printf 'screen %s\ninput %s\n' "$screen" "$input_value" >"$draft"; then
+    rm -f -- "$draft"
+    fail "cannot write the switches of $link"
+  fi
+  if ! mv -f -- "$draft" "$permissions/$link"; then
+    rm -f -- "$draft"
+    fail "cannot write the switches of $link"
+  fi
+done
+
+for link in "${targets[@]}"; do
+  status_line "$link"
+done

@@ -13,6 +13,13 @@
  * and the Activity entry gives the reason through this processor's label.
  * It has no instruction, so an intent model can never choose it.
  *
+ * When the link is connected but the device refused the screenshot because
+ * its screen switch is off (the link remembers the latest answer to a
+ * request that looks), the refusal says so instead: "Not typed: the screen
+ * is switched off on the linked device", recorded as
+ * TYPING_SCREEN_SWITCHED_OFF (switched-off-outcome.ts). Typing needs the
+ * screenshot's window, so dictation needs both switches.
+ *
  * Input: a frame without a screenshot, routed by its prefix.
  * Output: the outcome `skipped`.
  */
@@ -20,7 +27,9 @@
 import type { Activity } from '../../core/activity.ts';
 import type { Log, ScreenlessProcessor, SensorFrame } from '../../core/frame.ts';
 import type { UserSensorRouter } from '../../core/router.ts';
-import { linkNotConnected } from '../../linked-desktop/errors.ts';
+import { linkNotConnected, screenSwitchedOff } from '../../linked-desktop/errors.ts';
+import type { DesktopLink } from '../../linked-desktop/link.ts';
+import { screenSwitchedOffIntent } from './switched-off-outcome.ts';
 
 export class TypingWithoutLink implements ScreenlessProcessor {
   readonly id = 'typing-without-link';
@@ -37,6 +46,7 @@ export class TypingWithoutLink implements ScreenlessProcessor {
   constructor(
     private readonly log: Log,
     private readonly activity: Activity = {},
+    private readonly link?: Pick<DesktopLink, 'connected' | 'screenSwitchedOff'>,
   ) {}
 
   subscribe(router: UserSensorRouter): void {
@@ -45,6 +55,12 @@ export class TypingWithoutLink implements ScreenlessProcessor {
 
   async process(frame: SensorFrame, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
+    if (this.link?.connected === true && this.link.screenSwitchedOff) {
+      this.log('skipped', `Not typed: ${screenSwitchedOff}`, frame.id);
+      this.activity.intentRecognized?.(frame.id, screenSwitchedOffIntent);
+      this.activity.outcome?.(frame.id, 'skipped');
+      return;
+    }
     this.log('skipped', `Not typed: ${linkNotConnected}`, frame.id);
     this.activity.outcome?.(frame.id, 'skipped');
   }

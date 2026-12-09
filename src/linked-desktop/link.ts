@@ -53,7 +53,12 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { LinkedDeviceError, LinkUnavailableError, linkNotConnected } from './errors.ts';
-import { linkRequestFor } from './requests.ts';
+import {
+  linkRequestFor,
+  screenRequestWords,
+  type LinkRequest,
+  type LinkRequestWord,
+} from './requests.ts';
 import {
   checkHostAlias,
   checkResolvedConfiguration,
@@ -237,6 +242,15 @@ export class DesktopLink extends EventEmitter {
   get state(): LinkState {
     return this.currentState;
   }
+
+  /**
+   * Whether the device's latest answer to a request that looks at its
+   * screen was "the screen is switched off on this computer". It is only
+   * what the device last said: the server learns the switches only when it
+   * asks. TypingWithoutLink uses it to name the reason a frame has no
+   * screenshot.
+   */
+  screenSwitchedOff = false;
 
   get connected(): boolean {
     return this.currentState === 'connected';
@@ -555,7 +569,7 @@ export class DesktopLink extends EventEmitter {
     });
   }
 
-  /** One request through the shared connection; see `run`. */
+  /** One program call through the shared connection; see `run`. */
   private async request(
     file: string,
     args: string[],
@@ -565,6 +579,21 @@ export class DesktopLink extends EventEmitter {
   ): Promise<Buffer> {
     // Refused calls never reach the link (requests.ts).
     const request = linkRequestFor(file, args, window);
+    return this.carry(request, signal, maxBuffer, file);
+  }
+
+  /**
+   * One request that was already built and checked (requests.ts or
+   * agent-requests.ts) through the shared connection: the agents' desktop
+   * tools use it. Same contract as `run`. `label` names the request in
+   * error messages.
+   */
+  async carry(
+    request: LinkRequest,
+    signal: AbortSignal,
+    maxBuffer: number,
+    label: string,
+  ): Promise<Buffer> {
     signal.throwIfAborted();
 
     if (!this.connected) {
@@ -661,7 +690,8 @@ export class DesktopLink extends EventEmitter {
     if (signal.aborted) {
       throw signal.reason;
     }
-    const failure = this.failureOf(outcome, limit, request.timeLimitMs, tooLong, errors, file);
+    const failure = this.failureOf(outcome, limit, request.timeLimitMs, tooLong, errors, label);
+    this.noteScreenSwitch(request.word, failure);
     if (failure !== undefined) {
       // Which request failed: for `key-return` the keystroke may have been
       // made even though its answer was lost (TypingThroughLink says so).
@@ -677,6 +707,25 @@ export class DesktopLink extends EventEmitter {
     }
 
     return Buffer.concat(answer);
+  }
+
+  /**
+   * Keep `screenSwitchedOff` up to date from a request that looks at the
+   * screen: answered means on, refused with the switched-off status means
+   * off. Anything else (the link dropped, another failure) says nothing.
+   */
+  private noteScreenSwitch(
+    word: LinkRequestWord,
+    failure: LinkUnavailableError | LinkedDeviceError | undefined,
+  ): void {
+    if (!screenRequestWords.has(word)) {
+      return;
+    }
+    if (failure === undefined) {
+      this.screenSwitchedOff = false;
+    } else if (failure instanceof LinkedDeviceError && failure.switchedOff) {
+      this.screenSwitchedOff = true;
+    }
   }
 
   /** The error for a request that ended, or nothing when it succeeded. */

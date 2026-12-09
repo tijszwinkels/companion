@@ -1,0 +1,538 @@
+// The switches of the linked desktop on the device (integrations/linked-desktop/
+// README.md, "The switches"): which Companion server is asking, what its
+// switches allow at the moment of each request, and the `companion-link`
+// command that is the only way to change them.
+//
+// The entry script runs as sshd would run it, against the stand-in device
+// (test/linked-desktop-rig.ts), with nothing switched on at the start. The
+// last case goes through a real sshd with two server keys: two links with
+// different switches.
+//
+// Tables:
+//   request (every word) × switch state (missing, screen only, input until
+//   a time, input until logout, time run out, unreadable, malformed)
+//     → carried out, or refused with the switch named and nothing run;
+//   which server: no SSH_USER_AUTH, a password login, an unknown key, a key
+//     only in a comment, a key with two names → "cannot tell";
+//   companion-link: each form, wrong arguments, several links, the file's
+//     mode and its one-step replacement.
+
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { chmod, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+
+import {
+  collect,
+  linkedRig,
+  linkName,
+  standInDevice,
+  switchCommand,
+  type StandInDevice,
+} from '../linked-desktop-rig.ts';
+
+const switchedOff = 77;
+
+/** The stand-in's window in front (test/fixtures/linked-device/stand-in.mjs). */
+const window = '0x5a5a5a5a';
+
+/** Each request word with a valid input, and the switch it needs. */
+const requests: { word: string; input: string; needs: 'screen' | 'input' }[] = [
+  { word: 'activewindow', input: '', needs: 'screen' },
+  { word: 'monitors', input: '', needs: 'screen' },
+  { word: 'clients', input: '', needs: 'screen' },
+  { word: 'screenshot', input: '1 0 0 400 300\n', needs: 'screen' },
+  { word: 'type', input: `${window}\n5\nhello`, needs: 'input' },
+  { word: 'key-return', input: `${window}\n`, needs: 'input' },
+  { word: 'key', input: `${window}\nctrl+l\n`, needs: 'input' },
+  { word: 'click', input: `${window}\n110 100\n`, needs: 'input' },
+  { word: 'focus', input: `${window}\n`, needs: 'input' },
+];
+
+/** What each refusal says, by the request. */
+function offMessage(word: string): string {
+  const notDone =
+    word === 'click'
+      ? 'not clicked'
+      : word === 'focus'
+        ? 'not focused'
+        : word === 'key'
+          ? 'not pressed'
+          : 'not typed';
+  const screen = ['activewindow', 'monitors', 'clients', 'screenshot'].includes(word);
+  return screen
+    ? 'companion-link: the screen is switched off on this computer\n'
+    : `companion-link: ${notDone}: input is switched off on this computer\n`;
+}
+
+/** Run one request as the listener does (input open until the answer). */
+function ask(device: StandInDevice, word: string, input: string, environment = {}) {
+  return device.runEntry(word, input, environment, { keepOpen: true }).finished;
+}
+
+/** The desktop programs started so far (systemctl only supplies session variables). */
+async function programs(device: StandInDevice): Promise<string[]> {
+  const calls = await device.calls();
+  return calls.filter((call) => call.program !== 'systemctl').map((call) => call.program);
+}
+
+/** The link's switch file, written directly (as companion-link would, or broken). */
+function switchFile(device: StandInDevice, name = linkName): string {
+  return join(device.runtime, 'companion-link', 'permissions', name);
+}
+
+async function writeSwitches(device: StandInDevice, text: string): Promise<void> {
+  await mkdir(join(device.runtime, 'companion-link', 'permissions'), {
+    recursive: true,
+    mode: 0o700,
+  });
+  await writeFile(switchFile(device), text, { mode: 0o600 });
+}
+
+/** Seconds since 1970, as the switch file stores an end time. */
+function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+test('every request needs its switch: carried out only while it is on', async (context) => {
+  const device = await standInDevice(context, { switchesOn: false });
+
+  const states: {
+    name: string;
+    prepare: () => Promise<void>;
+    allowed: { screen: boolean; input: boolean };
+  }[] = [
+    {
+      name: 'missing (nothing switched on yet)',
+      prepare: async () => {},
+      allowed: { screen: false, input: false },
+    },
+    {
+      name: 'screen only',
+      prepare: () => writeSwitches(device, 'screen on\ninput off\n'),
+      allowed: { screen: true, input: false },
+    },
+    {
+      name: 'input until a time to come, screen off',
+      prepare: () => writeSwitches(device, `screen off\ninput until ${nowSeconds() + 600}\n`),
+      allowed: { screen: false, input: true },
+    },
+    {
+      name: 'both, input until logout',
+      prepare: () => writeSwitches(device, 'screen on\ninput session\n'),
+      allowed: { screen: true, input: true },
+    },
+    {
+      name: 'input whose time has run out',
+      prepare: () => writeSwitches(device, `screen on\ninput until ${nowSeconds() - 1}\n`),
+      allowed: { screen: true, input: false },
+    },
+  ];
+
+  for (const state of states) {
+    await state.prepare();
+    for (const request of requests) {
+      const before = (await programs(device)).length;
+      const result = await ask(device, request.word, request.input);
+      const allowed = state.allowed[request.needs];
+      const what = `${state.name}: ${request.word}`;
+      if (allowed) {
+        assert.equal(result.status, 0, `${what}: ${result.stderr}`);
+        assert.ok((await programs(device)).length > before, what);
+      } else {
+        assert.equal(result.status, switchedOff, what);
+        assert.equal(result.stderr, offMessage(request.word), what);
+        // Refused before anything ran on the desktop.
+        assert.equal((await programs(device)).length, before, what);
+      }
+    }
+  }
+
+  // `hold` needs no switch, and no key identity either.
+  const hold = await device.runEntry('hold', '', { SSH_USER_AUTH: '' }).finished;
+  assert.equal(hold.status, 0);
+  assert.equal(hold.stdout.toString(), 'companion-link ready\n');
+});
+
+test('switches that cannot be told refuse every request ("cannot tell")', async (context) => {
+  const device = await standInDevice(context, { switchesOn: false });
+  const later = nowSeconds() + 600;
+
+  const broken: [string, () => Promise<void>][] = [
+    ['an unknown screen value', () => writeSwitches(device, `screen yes\ninput until ${later}\n`)],
+    ['an unknown input value', () => writeSwitches(device, 'screen on\ninput always\n')],
+    ['a third line', () => writeSwitches(device, 'screen on\ninput session\nscreen on\n')],
+    ['one line only', () => writeSwitches(device, 'screen on\n')],
+    ['no final newline', () => writeSwitches(device, 'screen on\ninput session')],
+    [
+      'a leading zero in the time',
+      () => writeSwitches(device, `screen on\ninput until 0${later}\n`),
+    ],
+    ['an empty file', () => writeSwitches(device, '')],
+    ['a very long line', () => writeSwitches(device, 'screen on' + ' '.repeat(10_000) + '\n')],
+    [
+      'an unreadable file',
+      async () => {
+        await writeSwitches(device, 'screen on\ninput session\n');
+        await chmod(switchFile(device), 0o000);
+      },
+    ],
+    [
+      'a symbolic link',
+      async () => {
+        const target = join(device.directory, 'elsewhere');
+        await writeFile(target, 'screen on\ninput session\n');
+        await mkdir(join(device.runtime, 'companion-link', 'permissions'), { recursive: true });
+        await symlink(target, switchFile(device));
+      },
+    ],
+  ];
+
+  for (const [name, prepare] of broken) {
+    await prepare();
+    for (const request of requests) {
+      const result = await ask(device, request.word, request.input);
+      assert.equal(result.status, switchedOff, `${name}: ${request.word}`);
+      assert.match(
+        result.stderr,
+        /^companion-link: cannot tell whether /,
+        `${name}: ${request.word}`,
+      );
+    }
+    await rm(switchFile(device), { force: true });
+  }
+  assert.deepEqual(await programs(device), []);
+});
+
+test('the switches of the server that asks: told by its key, or refused', async (context) => {
+  const device = await standInDevice(context);
+  const [keyType, keyBlob] = device.clientPublic.split(' ');
+  const auth = join(device.keys, 'other-auth');
+
+  // Switched on, and the right key: carried out.
+  let result = await ask(device, 'activewindow', '');
+  assert.equal(result.status, 0, result.stderr);
+
+  const cases: [string, NodeJS.ProcessEnv, string | undefined, RegExp][] = [
+    [
+      'no SSH_USER_AUTH (ExposeAuthInfo not set)',
+      { SSH_USER_AUTH: '' },
+      undefined,
+      /ExposeAuthInfo yes is required/,
+    ],
+    [
+      'a login without a key',
+      { SSH_USER_AUTH: auth },
+      'password\n',
+      /the server did not log in with a key/,
+    ],
+    [
+      'two ways of logging in',
+      { SSH_USER_AUTH: auth },
+      `publickey ${keyType} ${keyBlob}\npassword\n`,
+      /more than one way of logging in/,
+    ],
+    [
+      'a key that is not in the key file',
+      { SSH_USER_AUTH: auth },
+      `publickey ${keyType} AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOtherKeyOtherKeyOtherKey\n`,
+      /no companion-link:NAME comment/,
+    ],
+    [
+      'a key whose line has no link name',
+      { SSH_USER_AUTH: auth, COMPANION_LINK_KEYS: join(device.keys, 'unnamed') },
+      `publickey ${keyType} ${keyBlob}\n`,
+      /no companion-link:NAME comment/,
+    ],
+    [
+      'a key named only in a comment line',
+      { SSH_USER_AUTH: auth, COMPANION_LINK_KEYS: join(device.keys, 'commented') },
+      `publickey ${keyType} ${keyBlob}\n`,
+      /no companion-link:NAME comment/,
+    ],
+    [
+      'a key with two link names',
+      { SSH_USER_AUTH: auth, COMPANION_LINK_KEYS: join(device.keys, 'two-names') },
+      `publickey ${keyType} ${keyBlob}\n`,
+      /the key has two link names/,
+    ],
+    [
+      'a link name that breaks the pattern',
+      { SSH_USER_AUTH: auth, COMPANION_LINK_KEYS: join(device.keys, 'bad-name') },
+      `publickey ${keyType} ${keyBlob}\n`,
+      /does not end with companion-link:NAME/,
+    ],
+  ];
+  await writeFile(join(device.keys, 'unnamed'), `restrict ${keyType} ${keyBlob} laptop\n`);
+  await writeFile(
+    join(device.keys, 'commented'),
+    `# restrict ${keyType} ${keyBlob} companion-link:${linkName}\n`,
+  );
+  await writeFile(
+    join(device.keys, 'two-names'),
+    `restrict ${keyType} ${keyBlob} companion-link:${linkName}\n` +
+      `restrict ${keyType} ${keyBlob} companion-link:other\n`,
+  );
+  await writeFile(
+    join(device.keys, 'bad-name'),
+    `restrict ${keyType} ${keyBlob} companion-link:../${linkName}\n`,
+  );
+
+  for (const [name, environment, authText, message] of cases) {
+    if (authText !== undefined) {
+      await writeFile(auth, authText);
+    }
+    for (const request of requests) {
+      result = await ask(device, request.word, request.input, environment);
+      assert.equal(result.status, switchedOff, `${name}: ${request.word}`);
+      assert.match(result.stderr, message, `${name}: ${request.word}`);
+    }
+  }
+});
+
+/** Run the real companion-link command on the device. */
+function companionLink(device: StandInDevice, args: string[], keys = device.authorizedKeys) {
+  const child = spawn(switchCommand, args, {
+    env: {
+      PATH: '/usr/bin:/bin',
+      HOME: device.directory,
+      XDG_RUNTIME_DIR: device.runtime,
+      COMPANION_LINK_KEYS: keys,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  return collect(child, '').finished;
+}
+
+test('companion-link: each form, its file, and wrong arguments', async (context) => {
+  const device = await standInDevice(context, { switchesOn: false });
+  const run = (...args: string[]) => companionLink(device, args);
+
+  let result = await run('status');
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout.toString(), `${linkName}: off\n`);
+
+  result = await run('allow', 'screen');
+  assert.equal(result.stdout.toString(), `${linkName}: screen\n`);
+  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen on\ninput off\n');
+
+  // Durations: an end time that far from now, as a clock time in status.
+  for (const [duration, seconds] of [
+    ['15m', 15 * 60],
+    ['1h', 60 * 60],
+    ['8h', 8 * 60 * 60],
+  ] as const) {
+    const before = nowSeconds();
+    result = await run('allow', 'input', duration);
+    assert.equal(result.status, 0, result.stderr);
+    const [, until] = /^screen on\ninput until ([0-9]+)\n$/.exec(
+      await readFile(switchFile(device), 'utf8'),
+    )!;
+    assert.ok(Number(until) >= before + seconds && Number(until) <= nowSeconds() + seconds);
+    const clock = new Date(Number(until) * 1000).toTimeString().slice(0, 5);
+    assert.equal(result.stdout.toString(), `${linkName}: screen, input until ${clock}\n`);
+  }
+
+  result = await run(linkName, 'allow', 'input', 'session');
+  assert.equal(result.stdout.toString(), `${linkName}: screen, input until logout\n`);
+  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen on\ninput session\n');
+
+  result = await run('deny', 'screen');
+  assert.equal(result.stdout.toString(), `${linkName}: input until logout\n`);
+  result = await run('deny', 'input');
+  assert.equal(result.stdout.toString(), `${linkName}: off\n`);
+  await run('allow', 'screen');
+  result = await run('deny', 'all');
+  assert.equal(result.stdout.toString(), `${linkName}: off\n`);
+  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen off\ninput off\n');
+
+  // The file and its directories are this user's alone; no draft is left.
+  const permissions = join(device.runtime, 'companion-link', 'permissions');
+  assert.equal((await stat(switchFile(device))).mode & 0o777, 0o600);
+  assert.equal((await stat(permissions)).mode & 0o777, 0o700);
+  assert.equal((await stat(join(device.runtime, 'companion-link'))).mode & 0o777, 0o700);
+  assert.deepEqual((await readdir(permissions)).sort(), ['.lock', linkName]);
+
+  // A time that has run out shows as off.
+  await writeSwitches(device, `screen on\ninput until ${nowSeconds() - 5}\n`);
+  result = await run('status');
+  assert.equal(result.stdout.toString(), `${linkName}: screen\n`);
+
+  // A broken file shows "cannot tell"; a change starts again from off.
+  await writeSwitches(device, 'screen maybe\ninput session\n');
+  result = await run('status');
+  assert.match(result.stdout.toString(), new RegExp(`^${linkName}: cannot tell \\(`));
+  result = await run('allow', 'screen');
+  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen on\ninput off\n');
+
+  // Wrong arguments: usage, status 64, nothing changed.
+  const before = await readFile(switchFile(device), 'utf8');
+  for (const args of [
+    [],
+    ['allow'],
+    ['allow', 'input'],
+    ['allow', 'input', '2h'],
+    ['allow', 'input', 'always'],
+    ['allow', 'screen', 'now'],
+    ['allow', 'everything'],
+    ['deny'],
+    ['deny', 'keyboard'],
+    ['status', 'extra'],
+    ['switch', 'on'],
+    ['Bad_Name', 'status'],
+    ['../x', 'status'],
+  ]) {
+    result = await run(...args);
+    assert.equal(result.status, 64, args.join(' '));
+  }
+  assert.equal(await readFile(switchFile(device), 'utf8'), before);
+
+  // A link that is not in the key file.
+  result = await run('other', 'allow', 'screen');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /no link named other/);
+});
+
+test('companion-link: several links, each with its own switches', async (context) => {
+  const device = await standInDevice(context, { switchesOn: false });
+  const keys = join(device.keys, 'several');
+  await writeFile(
+    keys,
+    'restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOffice companion-link:office\n' +
+      '# restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOld companion-link:old\n' +
+      'restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHome companion-link:home\n',
+  );
+  const run = (...args: string[]) => companionLink(device, args, keys);
+
+  let result = await run('status');
+  assert.equal(result.stdout.toString(), 'office: off\nhome: off\n');
+
+  // `allow` needs a name now; `deny` without one switches every link off.
+  result = await run('allow', 'screen');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /several links \(office home\): name one/);
+
+  await run('office', 'allow', 'screen');
+  await run('home', 'allow', 'input', 'session');
+  result = await run('status');
+  assert.equal(result.stdout.toString(), 'office: screen\nhome: input until logout\n');
+  result = await run('home', 'status');
+  assert.equal(result.stdout.toString(), 'home: input until logout\n');
+
+  result = await run('deny', 'all');
+  assert.equal(result.stdout.toString(), 'office: off\nhome: off\n');
+
+  // A link only in a comment does not exist.
+  result = await run('old', 'allow', 'screen');
+  assert.equal(result.status, 1);
+});
+
+test('companion-link: concurrent changes each leave a whole file', async (context) => {
+  const device = await standInDevice(context, { switchesOn: false });
+  const changes: Promise<unknown>[] = [];
+  let reading = true;
+  const seen = new Set<string>();
+  const reader = (async () => {
+    while (reading) {
+      try {
+        seen.add(await readFile(switchFile(device), 'utf8'));
+      } catch {
+        // Not written yet.
+      }
+    }
+  })();
+  for (let index = 0; index < 20; index += 1) {
+    const args = index % 2 === 0 ? ['allow', 'screen'] : ['allow', 'input', 'session'];
+    changes.push(companionLink(device, args));
+  }
+  await Promise.all(changes);
+  reading = false;
+  await reader;
+
+  // Every version a reader saw was a whole file.
+  for (const text of seen) {
+    assert.match(text, /^screen (on|off)\ninput (off|session)\n$/, JSON.stringify(text));
+  }
+  // Each change read the other's result under the lock: both are on.
+  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen on\ninput session\n');
+});
+
+test('through a real sshd: two links, each server held to its own switches', async (context) => {
+  const rig = await linkedRig(context, { switchesOn: false });
+
+  // A second server's key, named "other" on the device, beside the rig's.
+  const otherKey = join(rig.keys, 'other');
+  await promisify(execFile)('ssh-keygen', [
+    '-q',
+    '-t',
+    'ed25519',
+    '-N',
+    '',
+    '-C',
+    'companion-link:other',
+    '-f',
+    otherKey,
+  ]);
+  const otherPublic = (await readFile(otherKey + '.pub', 'utf8')).trim();
+  const firstLine = (await readFile(rig.authorizedKeys, 'utf8')).trim();
+  const options = firstLine.slice(0, firstLine.indexOf(' ssh-ed25519 '));
+  await writeFile(rig.authorizedKeys, `${firstLine}\n${options} ${otherPublic}\n`, {
+    mode: 0o600,
+  });
+
+  /** One request through sshd with `key`, as a listener would send it. */
+  const through = (key: string, word: string, input = '') => {
+    const child = spawn(
+      rig.ssh,
+      [
+        '-T',
+        '-o',
+        'BatchMode=yes',
+        '-o',
+        'StrictHostKeyChecking=yes',
+        '-i',
+        key,
+        '--',
+        'companion-device-test',
+        word,
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    return collect(child, input, { keepOpen: true }).finished;
+  };
+
+  const switches = (...args: string[]) => companionLink(rig.device, args);
+
+  // Nothing on: both refused.
+  for (const key of [rig.clientKey, otherKey]) {
+    const result = await through(key, 'activewindow');
+    assert.equal(result.status, switchedOff);
+    assert.equal(result.stderr, 'companion-link: the screen is switched off on this computer\n');
+  }
+
+  // The screen for the rig's link only: the other server is still refused.
+  await switches(linkName, 'allow', 'screen');
+  let result = await through(rig.clientKey, 'activewindow');
+  assert.equal(result.status, 0, result.stderr);
+  result = await through(otherKey, 'activewindow');
+  assert.equal(result.status, switchedOff);
+
+  // Input for the other link only: it may type, but not look; the rig's
+  // link may look, but not type.
+  await switches('other', 'allow', 'input', '15m');
+  result = await through(otherKey, 'type', `${window}\n5\nhello`);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(await rig.typed(), 'hello');
+  result = await through(rig.clientKey, 'type', `${window}\n5\nworld`);
+  assert.equal(result.status, switchedOff);
+  assert.equal(
+    result.stderr,
+    'companion-link: not typed: input is switched off on this computer\n',
+  );
+  assert.equal(await rig.typed(), 'hello');
+
+  result = await switches('status');
+  assert.match(result.stdout.toString(), /^test: screen\nother: input until [0-9]{2}:[0-9]{2}\n$/);
+});

@@ -14,6 +14,14 @@
  * }
  * ```
  *
+ * On a Companion that runs on a server with a linked desktop
+ * (`--headless --linked-desktop HOST`), `"desktop": { "linkedDevice": true }`
+ * makes the desktop group act on the linked device instead
+ * (desktop/linked-tools.ts): six tools, offered only when the listener
+ * announces the `linked-desktop` capability for the turn, and no desktop
+ * tools at all otherwise. The pointer helper then lives on the device, so
+ * `pointerHelper` is refused together with it.
+ *
  * - A missing file enables no parity tools. Companion never creates it.
  * - Every section is optional; an absent section leaves its tools out.
  * - Unknown keys and invalid values are errors. The bridge then exits and
@@ -35,6 +43,11 @@ export interface ClaudeToolSettings {
   desktop?: {
     /** The `pointer-click` helper. Without it, clicks only support `dry_run`. */
     pointerHelper?: string;
+    /**
+     * Act on the linked device through the listener's link instead of on
+     * this machine's desktop (desktop/linked-tools.ts).
+     */
+    linkedDevice?: boolean;
   };
   /** `openrig_submit`, `openrig_progress`, `openrig_preview`. */
   openRig?: {
@@ -78,7 +91,7 @@ export function parseClaudeToolSettings(value: unknown): ClaudeToolSettings {
     if (!isObject(value.desktop)) {
       throw Error(`${claudeToolsFileName}: desktop must be an object`);
     }
-    rejectUnknownKeys(value.desktop, ['pointerHelper'], 'desktop');
+    rejectUnknownKeys(value.desktop, ['pointerHelper', 'linkedDevice'], 'desktop');
 
     settings.desktop = {};
     if (value.desktop.pointerHelper !== undefined) {
@@ -86,6 +99,17 @@ export function parseClaudeToolSettings(value: unknown): ClaudeToolSettings {
         value.desktop.pointerHelper,
         'desktop.pointerHelper',
       );
+    }
+    if (value.desktop.linkedDevice !== undefined) {
+      if (typeof value.desktop.linkedDevice !== 'boolean') {
+        throw Error(`${claudeToolsFileName}: desktop.linkedDevice must be true or false`);
+      }
+      if (value.desktop.linkedDevice && settings.desktop.pointerHelper !== undefined) {
+        throw Error(
+          `${claudeToolsFileName}: desktop.pointerHelper cannot be combined with desktop.linkedDevice (the linked device has its own helper)`,
+        );
+      }
+      settings.desktop.linkedDevice = value.desktop.linkedDevice;
     }
   }
 

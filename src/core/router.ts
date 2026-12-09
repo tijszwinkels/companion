@@ -314,8 +314,13 @@ export class UserSensorRouter extends EventEmitter implements InspectableModule 
     }
 
     const prefixes = (processor.prefixes ?? []).map((prefix) => prefix.trim().toLowerCase());
-    if (processor.instruction === undefined && prefixes.length === 0) {
+    const namesAnOutcomeOnly =
+      isScreenlessProcessor(processor) && processor.namesAnOutcomeOnly === true;
+    if (processor.instruction === undefined && prefixes.length === 0 && !namesAnOutcomeOnly) {
       throw Error('Processor requires an instruction or a prefix');
+    }
+    if (namesAnOutcomeOnly && (processor.instruction !== undefined || prefixes.length > 0)) {
+      throw Error('A processor that only names an outcome has no instruction and no prefix');
     }
 
     // Validate the whole subscription before adding anything to the registry.
