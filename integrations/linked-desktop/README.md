@@ -68,18 +68,18 @@ sshd 127.0.0.1:22 ◀───────────────────�
 The link gives the server exactly these requests, and nothing else. Each
 needs one of the two [switches](#the-switches):
 
-| Request        | Switch | Runs on the device                                                                                                  |
-| -------------- | ------ | ------------------------------------------------------------------------------------------------------------------- |
-| `activewindow` | screen | `hyprctl -j activewindow`                                                                                           |
-| `monitors`     | screen | `hyprctl -j monitors`                                                                                               |
-| `clients`      | screen | `hyprctl -j clients` (the list of windows)                                                                          |
-| `screenshot`   | screen | `grim -t png -s SCALE -g "X,Y WxH" -` (one rectangle, at most 1280 pixels a side after scaling)                     |
-| `type`         | input  | `wtype -d 1 -- TEXT`, if the window named is in front                                                               |
-| `key-return`   | input  | `wtype -k Return`, if the window named is in front                                                                  |
-| `key`          | input  | one key or combination from a fixed list, `wtype -M ctrl -k l -m ctrl`, if the window named is in front             |
-| `click`        | input  | moves the pointer to a point inside the window named, checks it got there, clicks (`companion-link-pointer --left`) |
-| `focus`        | input  | brings the window named to the front (`hyprctl dispatch 'hl.dsp.focus({ window = "address:0x…" })'`)                |
-| `hold`         | —      | nothing; keeps the shared connection open                                                                           |
+| Request        | Switch | Runs on the device                                                                                                                                                                        |
+| -------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `activewindow` | screen | `hyprctl -j activewindow`                                                                                                                                                                 |
+| `monitors`     | screen | `hyprctl -j monitors`                                                                                                                                                                     |
+| `clients`      | screen | `hyprctl -j clients` (the list of windows)                                                                                                                                                |
+| `screenshot`   | screen | `grim -t png -s SCALE -g "X,Y WxH" -` (one rectangle, at most 1280 pixels a side after scaling)                                                                                           |
+| `type`         | input  | `wtype -d 1 -- TEXT`, if the window named is in front                                                                                                                                     |
+| `key-return`   | input  | `wtype -k Return`, if the window named is in front                                                                                                                                        |
+| `key`          | input  | one key or combination from a fixed list, `wtype -M ctrl -k l -m ctrl`, if the window named is in front                                                                                   |
+| `click`        | input  | if the window named is in front at exactly the rectangle of the agent's screenshot: moves the pointer to a point inside it, checks it got there, clicks (`companion-link-pointer --left`) |
+| `focus`        | input  | brings the window named to the front (`hyprctl dispatch 'hl.dsp.focus({ window = "address:0x…" })'`), not while the screen is locked or a layer holds the keyboard exclusively            |
+| `hold`         | —      | nothing; keeps the shared connection open                                                                                                                                                 |
 
 That is still a lot. Whoever controls the listener's account on the server
 can, while the service runs and the switches allow it: read the titles and
@@ -145,7 +145,10 @@ Two switches per link:
 Nothing is on at the start. The switches live in the session's runtime
 directory, `$XDG_RUNTIME_DIR/companion-link/permissions/NAME`, which is
 emptied when you log out and when the computer restarts: then everything is
-off again. A missing file means off. A file that cannot be read or
+off again. They also name the graphical login (the Hyprland instance) they
+were set in, so they are off in a later login even when the runtime
+directory outlived the earlier one (another login of yours kept it, or
+lingering). A missing file means off. A file that cannot be read or
 understood means the request is refused ("cannot tell").
 
 The `companion-link` command (installed beside the entry script) is the only
@@ -170,9 +173,13 @@ laptop-backup: off
 `cannot tell (why)`.) With several links, name the link first:
 `companion-link office allow screen`. Without a name, `deny` switches every
 link off and `status` lists every link; `allow` then needs a name. With one
-link the name may be left out. Each change replaces the link's file in one
-step, so the entry script always reads the old or the new switches, never
-half of each.
+link the name may be left out. `allow` and `status` must run inside your
+desktop session (a terminal on the desktop); `deny` works from anywhere.
+Link names `allow`, `deny`, `status` and `help` are not valid; a key line
+with an invalid name is reported and left out, and the other links still
+work. Each change replaces the link's file in one step, under a lock, so
+the entry script always reads the old or the new switches, never half of
+each.
 
 **How the device knows which server asks.** By the key it logged in with.
 Each server's key line in `~/.ssh/companion-link_authorized_keys` ends with
@@ -233,7 +240,12 @@ before. The switches on the device still decide every call.
 bridge, a separate process. It sends each call to the listener, over the
 same loopback endpoint and per-turn token as the session tools. The listener
 checks the call, turns it into one of the requests above, and sends it
-through its one link. The bridge opens no connection of its own.
+through its one link. The bridge opens no connection of its own. The
+listener accepts these calls only from a Claude Code turn for which it read
+`linkedDevice` in `claude-tools.json` itself; any other turn's token (a Pi
+turn, a turn without the setting) is refused. At most four calls run at
+once (more are refused as busy, nothing done), and an acting call that
+arrives twice with the same tool-use ID is carried out once.
 
 **What an agent is told.** Every tool's description says that the screen is
 the user's own computer, that a refusal "switched off on this computer"
@@ -243,10 +255,12 @@ linked device is not connected"; when the link was lost during an action, it
 is told that the action may or may not have happened.
 
 **Checks before acting** are the ones of dictation and more: for typing,
-keys and clicks the window named must be in front, the screen not locked
-and no layer surface holding the keyboard exclusively; a click's point must
-lie inside that window, and the pointer must be exactly there before the
-click is sent. The [keyboard-focus limit](#known-limit-keyboard-focus)
+keys, clicks and bringing a window to the front, the screen must not be
+locked and no layer surface may hold the keyboard exclusively; for typing,
+keys and clicks the window named must be in front. A click goes only to a
+window that is still exactly where the agent's screenshot showed it
+(position and size), before the pointer moves and again before the click,
+and only once the pointer is exactly on the point. The [keyboard-focus limit](#known-limit-keyboard-focus)
 applies to every acting tool.
 
 **Not for Pi conversations.** Pi conversations get their desktop tools from
@@ -326,6 +340,19 @@ milliseconds after them is not seen. The same holds for the agents' tools:
 typing, keys and clicks.
 
 ## Other known limits
+
+- **While input is on, the server can do whatever you can do at the
+  keyboard.** That includes typing a command into a terminal, and so
+  running `companion-link allow input 8h` itself to extend its own time.
+  The switches protect you while they are off; switch input on only for as
+  long as a task needs, and only for a server whose account you trust.
+- **Agents and dictation are not kept apart.** An agent's key or click can
+  land between dictated words typed into the same window (and the other way
+  round), as with the local desktop tools and local dictation on one
+  desktop. Do not dictate into the window an agent is working in.
+- **"Not typed: the screen is switched off …"** is also shown when the
+  device could not tell the switch (a damaged switch file); the listener's
+  log has the device's exact reason.
 
 - **A switch decides when a request starts.** Switching input off does not
   stop a request that is already running (a long text being typed); the
@@ -646,7 +673,13 @@ seconds. After step 5, check on the server that the port listens on
 loopback only: `ss -ltn 'sport = :22022'` shows `127.0.0.1:22022`, never
 `0.0.0.0` or `*`.
 
-**5. On the device: the service, one instance per link.** It is a template,
+**5. On the device: the service, one instance per link.** Upgrading from
+the single `companion-link.service` of an earlier version? Stop and remove
+it first, or it keeps holding the server's port:
+`systemctl --user disable --now companion-link.service` and
+`rm ~/.config/systemd/user/companion-link.service`. Its key line needs the
+`companion-link:NAME` comment and the `Match` block `ExposeAuthInfo yes`
+(step 2); until then every request is refused ("cannot tell"). The new service is a template,
 `companion-link@NAME.service`, that connects to the Host entry
 `companion-server-NAME`. If the server's port is not `22022`, change it in
 the file (for different ports per link, install a copy per link). Then:

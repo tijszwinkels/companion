@@ -785,6 +785,8 @@ test('session variables: from systemd, checked, or found by the socket', async (
   await socketAt(context, join(instance, '.socket.sock'));
   await writeFile(join(instance, 'hyprland.lock'), '42\nwayland-3\n');
   await socketAt(context, join(device.runtime, 'bus'));
+  // The switches belong to the login they were set in: set them in this one.
+  await device.switchesIn('abc123_1700000000_42', 'allow', 'screen');
   result = await activeWindow();
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(await lastEnvironment(), {

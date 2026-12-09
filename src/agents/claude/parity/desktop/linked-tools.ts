@@ -88,14 +88,45 @@ const switchesGuideline =
   'The desktop tools act on the user\'s own computer through a link. Access is switched on and off there by the user. After a refusal that says "switched off on this computer" or "not connected", stop using these tools and tell the user what is needed; never retry in a loop.';
 
 /**
+ * A refusal or failure the listener reported for one call. `code` is the
+ * listener's (src/linked-desktop/agent-service.ts): `switched-off`,
+ * `refused` and `invalid` mean nothing was done; `busy` likewise;
+ * `not-connected` and `device-failed` may come after the action.
+ */
+export class LinkedDesktopCallError extends Error {
+  constructor(
+    message: string,
+    readonly code: string | undefined,
+  ) {
+    super(message);
+    this.name = 'LinkedDesktopCallError';
+  }
+
+  /** Whether the listener or the device refused before doing anything. */
+  get nothingDone(): boolean {
+    return ['switched-off', 'refused', 'invalid', 'busy', 'unsupported'].includes(this.code ?? '');
+  }
+}
+
+/** One call: the request and its values, and the tool call it belongs to. */
+type LinkCall = (
+  request: Record<string, unknown>,
+  signal: AbortSignal,
+  toolUseId?: string,
+) => Promise<Buffer>;
+
+/**
  * One call to the listener. Resolves with the device's answer; rejects with
- * the listener's message (the device's reason, a switch that is off, a link
- * that is down) or when `signal` ends.
+ * a LinkedDesktopCallError carrying the listener's message (the device's
+ * reason, a switch that is off, a link that is down), or when `signal` ends.
+ * `toolUseId` names the tool call: the listener answers a repeated delivery
+ * of the same acting call once (session-tools-service.ts).
  */
 export async function callLinkedDesktop(
   connection: LinkedDesktopConnection,
   call: Record<string, unknown>,
   signal: AbortSignal,
+  toolUseId?: string,
 ): Promise<Buffer> {
   signal.throwIfAborted();
   if (
@@ -112,16 +143,24 @@ export async function callLinkedDesktop(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${connection.token}`,
     },
-    body: JSON.stringify({ ...call, method: 'linked-desktop', requestId: randomUUID() }),
+    body: JSON.stringify({
+      ...call,
+      method: 'linked-desktop',
+      requestId: toolUseId ?? randomUUID(),
+    }),
     signal: AbortSignal.any([signal, deadline]),
   });
 
   const value = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
-    throw Error(String(value.error || 'The linked desktop did not answer'));
+    const code = typeof value.code === 'string' ? value.code : undefined;
+    throw new LinkedDesktopCallError(
+      String(value.error || 'The linked desktop did not answer'),
+      code,
+    );
   }
   if (typeof value.answer !== 'string') {
-    throw Error('The linked desktop gave no answer');
+    throw new LinkedDesktopCallError('The linked desktop gave no answer', undefined);
   }
   return Buffer.from(value.answer, 'base64');
 }
@@ -132,19 +171,21 @@ const focusDispatchPattern = /^hl\.dsp\.focus\(\{ window = "address:(0x[0-9a-fA-
 /**
  * A `DesktopCommand` for windows.ts and the active-window reads: the few
  * program calls they make become link requests; anything else is refused.
+ * `toolUseId` names the tool call the commands belong to.
+ *
+ * The caller's per-command deadline (`timeoutMilliseconds`, five seconds in
+ * windows.ts) is not applied: through the link the listener's own bound
+ * decides, so that a silent link is reported as "not connected" rather than
+ * as a bare timeout. The bridge's own bound (`callTimeoutMilliseconds`) still
+ * holds.
  */
-export function linkedDesktopCommand(
-  call: (request: Record<string, unknown>, signal: AbortSignal) => Promise<Buffer>,
-): DesktopCommand {
+export function linkedDesktopCommand(call: LinkCall, toolUseId?: string): DesktopCommand {
   return async (file, args, options) => {
-    const signal = AbortSignal.any([
-      options.signal,
-      AbortSignal.timeout(options.timeoutMilliseconds),
-    ]);
+    const signal = options.signal;
 
     if (file === 'hyprctl' && args.length === 2 && args[0] === '-j') {
       if (args[1] === 'clients' || args[1] === 'activewindow') {
-        const answer = await call({ request: args[1] }, signal);
+        const answer = await call({ request: args[1] }, signal, toolUseId);
         return answer.toString('utf8');
       }
     }
@@ -152,7 +193,7 @@ export function linkedDesktopCommand(
     if (file === 'hyprctl' && args.length === 2 && args[0] === 'dispatch') {
       const focus = focusDispatchPattern.exec(args[1]);
       if (focus) {
-        const answer = await call({ request: 'focus', window: focus[1] }, signal);
+        const answer = await call({ request: 'focus', window: focus[1] }, signal, toolUseId);
         return answer.toString('utf8');
       }
     }
@@ -164,15 +205,14 @@ export function linkedDesktopCommand(
 export interface LinkedDesktopToolOptions {
   connection: LinkedDesktopConnection;
   /** Replaces the HTTP call in tests. */
-  call?: (request: Record<string, unknown>, signal: AbortSignal) => Promise<Buffer>;
+  call?: LinkCall;
 }
 
 export function linkedDesktopTools(options: LinkedDesktopToolOptions): BridgeTool[] {
-  const call =
+  const call: LinkCall =
     options.call ??
-    ((request: Record<string, unknown>, signal: AbortSignal) =>
-      callLinkedDesktop(options.connection, request, signal));
-  const run = linkedDesktopCommand(call);
+    ((request, signal, toolUseId) =>
+      callLinkedDesktop(options.connection, request, signal, toolUseId));
   const queue = new DesktopActionQueue();
 
   const listWindowsTool: BridgeTool = {
@@ -192,8 +232,10 @@ export function linkedDesktopTools(options: LinkedDesktopToolOptions): BridgeToo
         limit: { type: 'integer', minimum: 1, maximum: 25 },
       },
     },
-    execute(_toolUseId, parameters, signal) {
-      return queue.run(() => listWindows(parameters, run, signal));
+    execute(toolUseId, parameters, signal) {
+      return queue.run(() =>
+        listWindows(parameters, linkedDesktopCommand(call, toolUseId), signal),
+      );
     },
   };
 
@@ -223,10 +265,8 @@ export function linkedDesktopTools(options: LinkedDesktopToolOptions): BridgeToo
       },
       required: ['window_address', 'expected_app', 'expected_pid'],
     },
-    execute(_toolUseId, parameters, signal) {
-      return queue.run(() =>
-        focusWindow(parameters as unknown as FocusWindowParameters, run, signal),
-      );
+    execute(toolUseId, parameters, signal) {
+      return queue.run(() => linkedFocus(parameters, call, toolUseId, signal));
     },
   };
 
@@ -269,8 +309,10 @@ export function linkedDesktopTools(options: LinkedDesktopToolOptions): BridgeToo
       },
       required: ['x', 'y', 'window_address', 'expected_region'],
     },
-    execute(_toolUseId, parameters, signal) {
-      return queue.run(() => linkedClick(parameters, run, call, signal));
+    execute(toolUseId, parameters, signal) {
+      return queue.run(() =>
+        linkedClick(parameters, linkedDesktopCommand(call, toolUseId), call, toolUseId, signal),
+      );
     },
   };
 
@@ -295,9 +337,11 @@ export function linkedDesktopTools(options: LinkedDesktopToolOptions): BridgeToo
         },
       },
     },
-    execute(_toolUseId, parameters, signal) {
+    execute(toolUseId, parameters, signal) {
       const delaySeconds = (parameters.delay_seconds as number | undefined) ?? 0;
-      return queue.run(() => linkedScreenshot(delaySeconds, run, call, signal));
+      return queue.run(() =>
+        linkedScreenshot(delaySeconds, linkedDesktopCommand(call, toolUseId), call, signal),
+      );
     },
   };
 
@@ -326,8 +370,8 @@ export function linkedDesktopTools(options: LinkedDesktopToolOptions): BridgeToo
       },
       required: ['text', 'window_address'],
     },
-    execute(_toolUseId, parameters, signal) {
-      return queue.run(() => linkedType(parameters, call, signal));
+    execute(toolUseId, parameters, signal) {
+      return queue.run(() => linkedType(parameters, call, toolUseId, signal));
     },
   };
 
@@ -354,8 +398,8 @@ export function linkedDesktopTools(options: LinkedDesktopToolOptions): BridgeToo
       },
       required: ['keys', 'window_address'],
     },
-    execute(_toolUseId, parameters, signal) {
-      return queue.run(() => linkedKeys(parameters, call, signal));
+    execute(toolUseId, parameters, signal) {
+      return queue.run(() => linkedKeys(parameters, call, toolUseId, signal));
     },
   };
 
@@ -363,7 +407,47 @@ export function linkedDesktopTools(options: LinkedDesktopToolOptions): BridgeToo
   return [listWindowsTool, focusWindowTool, clickTool, screenshotTool, typeTool, keysTool];
 }
 
-type LinkCall = (request: Record<string, unknown>, signal: AbortSignal) => Promise<Buffer>;
+/**
+ * `focus_window` through the link: windows.ts's own checks and messages,
+ * except when the device or the listener refused the focus request itself
+ * (a switch that is off, a locked screen, …): then nothing was focused, and
+ * the agent is told that plainly instead of "may have changed".
+ */
+async function linkedFocus(
+  parameters: Record<string, unknown>,
+  call: LinkCall,
+  toolUseId: string,
+  signal: AbortSignal,
+): Promise<string> {
+  let focusRefusal: LinkedDesktopCallError | undefined;
+  const watchedCall: LinkCall = async (request, callSignal, id) => {
+    try {
+      return await call(request, callSignal, id);
+    } catch (error) {
+      if (
+        request.request === 'focus' &&
+        error instanceof LinkedDesktopCallError &&
+        error.nothingDone
+      ) {
+        focusRefusal = error;
+      }
+      throw error;
+    }
+  };
+
+  try {
+    return await focusWindow(
+      parameters as unknown as FocusWindowParameters,
+      linkedDesktopCommand(watchedCall, toolUseId),
+      signal,
+    );
+  } catch (error) {
+    if (focusRefusal !== undefined) {
+      throw Error(`Not focused: ${focusRefusal.message}`, { cause: focusRefusal });
+    }
+    throw error;
+  }
+}
 
 /**
  * `screenshot_active_window` through the link: bracketed by two reads of
@@ -446,6 +530,7 @@ async function linkedClick(
   parameters: Record<string, unknown>,
   run: DesktopCommand,
   call: LinkCall,
+  toolUseId: string,
   signal: AbortSignal,
 ): Promise<string> {
   const x = parameters.x;
@@ -478,8 +563,14 @@ async function linkedClick(
   const [left, top] = window.at as [number, number];
   const target = { x: left + (x as number), y: top + (y as number) };
 
+  // The device checks the window again, at exactly this region, before the
+  // pointer moves and once more before the click.
   if (!dryRun) {
-    await call({ request: 'click', window: address, x: target.x, y: target.y }, signal);
+    await call(
+      { request: 'click', window: address, x: target.x, y: target.y, region: expectedRegion },
+      signal,
+      toolUseId,
+    );
   }
 
   const action = dryRun ? 'Dry run: would left-click' : 'Sent left click';
@@ -493,6 +584,7 @@ async function linkedClick(
 async function linkedType(
   parameters: Record<string, unknown>,
   call: LinkCall,
+  toolUseId: string,
   signal: AbortSignal,
 ): Promise<string> {
   const text = parameters.text;
@@ -511,7 +603,7 @@ async function linkedType(
     throw Error('Provide window_address from a fresh screenshot or list_windows.');
   }
 
-  await call({ request: 'type', window: address, text }, signal);
+  await call({ request: 'type', window: address, text }, signal, toolUseId);
   return `Typed ${text.length} characters into window ${address}. Take a fresh screenshot to verify the result; do not blindly retry.`;
 }
 
@@ -519,6 +611,7 @@ async function linkedType(
 async function linkedKeys(
   parameters: Record<string, unknown>,
   call: LinkCall,
+  toolUseId: string,
   signal: AbortSignal,
 ): Promise<string> {
   const keys = parameters.keys;
@@ -533,6 +626,6 @@ async function linkedKeys(
   }
 
   // The listener and the device check the keys against their fixed list.
-  await call({ request: 'key', window: address, keys }, signal);
+  await call({ request: 'key', window: address, keys }, signal, toolUseId);
   return `Pressed ${keys} in window ${address}. Take a fresh screenshot to verify the result; do not blindly retry.`;
 }

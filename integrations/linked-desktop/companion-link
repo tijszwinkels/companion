@@ -25,7 +25,11 @@
 #           (typing, keys, clicks, bringing a window to the front)
 # There is no "always": the switches live in the session's runtime
 # directory, $XDG_RUNTIME_DIR/companion-link/permissions/NAME, which is
-# emptied at logout and at a restart. Nothing is on at the start.
+# emptied at logout and at a restart, and they name the Hyprland instance
+# (the graphical login) they were set in: in a later login they are off,
+# even if the runtime directory outlived the earlier one. So `allow` must
+# run inside the desktop session (it reads HYPRLAND_INSTANCE_SIGNATURE).
+# Nothing is on at the start.
 #
 # Each change rewrites the link's file in one step (a new file, then a
 # rename), under a lock, so the entry script (companion-link-entry) reads
@@ -51,6 +55,21 @@ readonly usage_status=64
 readonly link_name_pattern='^[a-z0-9][a-z0-9-]{0,31}$'
 readonly keys_file=${COMPANION_LINK_KEYS:-$HOME/.ssh/companion-link_authorized_keys}
 
+# The Hyprland instance of this desktop session, when this runs in it.
+instance=${HYPRLAND_INSTANCE_SIGNATURE-}
+if [[ ! $instance =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
+  instance=''
+fi
+
+# Whether NAME is one of this command's own words: such a link could not be
+# named on the command line, so it is not a valid link name.
+reserved_name() {
+  case "$1" in
+    allow | deny | status | help) return 0 ;;
+  esac
+  return 1
+}
+
 usage() {
   if [[ -n ${1-} ]]; then
     printf 'companion-link: %s\n' "$1" >&2
@@ -72,6 +91,8 @@ fail() {
 # ---------------------------------------------------------------------------
 # The links: the names in the key file's "companion-link:NAME" comments, in
 # the order of the file, each once. Lines that start with "#" are comments.
+# A line with an invalid name is reported and left out, so that one typo
+# never keeps the other links from being switched off.
 
 links=()
 read_links() {
@@ -81,14 +102,16 @@ read_links() {
   local line
   local name
   local known=' '
-  while IFS= read -r line; do
+  # `|| [[ -n $line ]]`: a last line without a newline counts too.
+  while IFS= read -r line || [[ -n $line ]]; do
     if [[ $line =~ ^[[:space:]]*# ]]; then
       continue
     fi
     if [[ $line =~ [[:space:]]companion-link:([^[:space:]]*)$ ]]; then
       name=${BASH_REMATCH[1]}
-      if [[ ! $name =~ $link_name_pattern ]]; then
-        fail "the key file names an invalid link: companion-link:${name:0:40}"
+      if [[ ! $name =~ $link_name_pattern ]] || reserved_name "$name"; then
+        printf 'companion-link: ignored: the key file names an invalid link, companion-link:%s\n' "${name:0:40}" >&2
+        continue
       fi
       if [[ $known != *" $name "* ]]; then
         links+=("$name")
@@ -111,7 +134,7 @@ case "${1-}" in
   *)
     name=$1
     shift
-    if [[ ! $name =~ $link_name_pattern ]]; then
+    if [[ ! $name =~ $link_name_pattern ]] || reserved_name "$name"; then
       usage "invalid link name: ${name:0:40}"
     fi
     ;;
@@ -195,9 +218,10 @@ permissions=$directory/permissions
 
 # ---------------------------------------------------------------------------
 # One link's switches. read_switches sets screen (on|off), input (off|
-# session|until) and until (seconds since 1970, for "until"), or
-# problem (why they cannot be told). An end time that has passed reads as
-# off.
+# session|until) and until (seconds since 1970, for "until"), or problem
+# (why they cannot be told). An end time that has passed, and switches set
+# in another graphical login, read as off. The file is read as the entry
+# script reads it: exactly three lines, checked as a whole.
 
 read_switches() {
   local file=$permissions/$1
@@ -220,30 +244,36 @@ read_switches() {
     return
   fi
 
-  local screen_line=''
-  local input_line=''
-  local rest=''
-  if ! { IFS= read -r -n 64 screen_line && IFS= read -r -n 64 input_line; } <"$file"; then
-    problem="the switch file is incomplete"
+  # One read of the whole file, compared with its size: `read` drops NUL
+  # bytes, so a file with one is refused.
+  local size
+  local text=''
+  size=$(wc -c <"$file" 2>/dev/null)
+  IFS= read -r -d '' -N 300 text <"$file"
+  if [[ ! $size =~ ^[0-9]{1,3}$ ]] || ((size > 300 || ${#text} != size)); then
+    problem="the switch file is not understood"
     return
   fi
-  { IFS= read -r _ && IFS= read -r _ && IFS= read -r -n 1 rest; } <"$file"
-  if [[ -n $rest ]]; then
-    problem="the switch file has more than two lines"
+  local pattern=$'^screen (on|off)\ninput (off|session|until ([1-9][0-9]{0,11}))\nhyprland ([A-Za-z0-9_-]+)\n$'
+  if [[ ! $text =~ $pattern ]]; then
+    problem="the switch file is not understood"
     return
   fi
-  if [[ ! $screen_line =~ ^screen\ (on|off)$ ]]; then
-    problem="the switch file's screen line is not understood"
+  local stored_instance=${BASH_REMATCH[4]}
+  screen=${BASH_REMATCH[1]}
+  input=${BASH_REMATCH[2]%% *}
+  until=${BASH_REMATCH[3]}
+
+  if [[ -z $instance ]]; then
+    problem="run companion-link in your desktop session to see its switches"
     return
   fi
-  local screen_value=${BASH_REMATCH[1]}
-  if [[ ! $input_line =~ ^input\ (off|session|until\ ([1-9][0-9]{0,11}))$ ]]; then
-    problem="the switch file's input line is not understood"
+  if [[ $stored_instance != "$instance" ]]; then
+    screen=off
+    input=off
+    until=''
     return
   fi
-  screen=$screen_value
-  input=${BASH_REMATCH[1]%% *}
-  until=${BASH_REMATCH[2]-}
 
   local now
   printf -v now '%(%s)T' -1
@@ -295,9 +325,16 @@ fi
 # A change: make the directories (this user's only), take the lock, read
 # the link's switches, change one of them, and write the file in one step.
 
+# Switching on belongs to the desktop session the person sits at.
+if [[ $verb == allow && -z $instance ]]; then
+  fail "allow must run inside your desktop session (HYPRLAND_INSTANCE_SIGNATURE is not set)"
+fi
+
 for place in "$directory" "$permissions"; do
+  # Another companion-link may create it at the same moment: that is fine,
+  # the checks below decide.
   if [[ ! -e $place && ! -L $place ]]; then
-    mkdir -m 700 -- "$place" || fail "cannot create $place"
+    mkdir -m 700 -- "$place" 2>/dev/null
   fi
   if [[ -L $place || ! -d $place || ! -O $place ]]; then
     fail "$place is not a directory of this user"
@@ -320,7 +357,7 @@ for link in "${targets[@]}"; do
   read_switches "$link"
   # Switches that cannot be told are rewritten from "off": a change only
   # ever starts from the safe state.
-  if [[ -n $problem ]]; then
+  if [[ -n $problem || -z $instance ]]; then
     screen=off
     input=off
     until=''
@@ -357,15 +394,18 @@ for link in "${targets[@]}"; do
   if [[ $input == until ]]; then
     input_value="until $until"
   fi
+  # Only `deny` may run outside the desktop session; what it writes is off.
+  stored_instance=${instance:-unknown}
 
   # A new file beside the old one (mode 0600 from mktemp), then a rename,
   # which replaces the old file in one step.
   draft=$(mktemp "$permissions/.$link.XXXXXX") || fail "cannot write the switches of $link"
-  if ! printf 'screen %s\ninput %s\n' "$screen" "$input_value" >"$draft"; then
+  if ! printf 'screen %s\ninput %s\nhyprland %s\n' "$screen" "$input_value" "$stored_instance" >"$draft"; then
     rm -f -- "$draft"
     fail "cannot write the switches of $link"
   fi
-  if ! mv -f -- "$draft" "$permissions/$link"; then
+  # -T: the destination is that exact name, never a directory to move into.
+  if ! mv -f -T -- "$draft" "$permissions/$link"; then
     rm -f -- "$draft"
     fail "cannot write the switches of $link"
   fi

@@ -79,18 +79,27 @@ async function listenerSide(context: TestContext, rig: LinkedRig, withLink = tru
 }
 
 /** One turn's bridge tools, from a fresh lease, as mcp-server.ts builds them. */
+/**
+ * One turn's bridge tools, from a fresh lease, as mcp-server.ts builds them.
+ * The lease allows the linked desktop as AgentSessions grants it: for a
+ * Claude Code turn whose claude-tools.json says linkedDevice (`harness`
+ * "pi" never).
+ */
 async function turnTools(
   context: TestContext,
   service: SessionToolService,
   settings: Record<string, unknown>,
+  harness: 'claude-code' | 'pi' = 'claude-code',
 ) {
   const turn = new AbortController();
   context.after(() => turn.abort());
+  const parsed = parseClaudeToolSettings(settings);
   const lease = await service.lease(
     '00000000-0000-4000-8000-000000000001',
     'turn-1',
     0,
     turn.signal,
+    { linkedDesktop: harness === 'claude-code' && parsed.desktop?.linkedDevice === true },
   );
   const tools = bridgeTools(
     {
@@ -100,11 +109,23 @@ async function turnTools(
         capabilities: lease.capabilities,
       },
     },
-    parseClaudeToolSettings(settings),
+    parsed,
   );
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
   return { tools, byName, lease, turn };
 }
+
+/** A request straight to the endpoint with a lease, as any holder of it could send. */
+async function post(lease: { endpoint: string; token: string }, body: Record<string, unknown>) {
+  const response = await fetch(lease.endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${lease.token}` },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+}
+
+let callNumber = 0;
 
 /** Run one tool; the result's text, or the error's message. */
 async function call(
@@ -114,7 +135,9 @@ async function call(
   signal = new AbortController().signal,
 ): Promise<{ ok: boolean; text: string; images: number }> {
   try {
-    const result = await tools.get(name)!.execute('toolu_1', parameters, signal);
+    // Each call its own tool-use ID, as Claude Code gives them.
+    callNumber += 1;
+    const result = await tools.get(name)!.execute(`toolu_${callNumber}`, parameters, signal);
     if (typeof result === 'string') {
       return { ok: true, text: result, images: 0 };
     }
@@ -172,6 +195,28 @@ test('the linked tools exist only when switched on and announced by the listener
   );
   assert.doesNotMatch(turn.byName.get('list_windows')!.description, /own computer/);
 
+  // A lease without the linked desktop (no linkedDevice, or a Pi turn):
+  // the capability is not announced, and the endpoint refuses the method
+  // even when asked directly with that lease's token.
+  for (const [settings, harness] of [
+    [{ desktop: {} }, 'claude-code'],
+    [{ desktop: { linkedDevice: true } }, 'pi'],
+  ] as const) {
+    turn = await turnTools(context, withLink.service, settings, harness);
+    assert.ok(!turn.lease.capabilities.includes('linked-desktop'), harness);
+    const direct = await post(turn.lease, {
+      method: 'linked-desktop',
+      requestId: 'direct',
+      request: 'activewindow',
+    });
+    assert.equal(direct.status, 403, JSON.stringify(direct.body));
+  }
+  assert.deepEqual(
+    (await rig.calls()).filter((entry) => entry.program !== 'systemctl'),
+    [],
+    'nothing reached the device',
+  );
+
   // No desktop section: no desktop tools.
   turn = await turnTools(context, withLink.service, {});
   assert.deepEqual(
@@ -190,7 +235,7 @@ test('each tool × the switches: carried out only as far as the device allows', 
   const rig = await linkedRig(context, { switchesOn: false });
   const listener = await listenerSide(context, rig);
   await eventually(async () => listener.link.connected, 20_000, 'the link to connect');
-  const { byName } = await turnTools(context, listener.service, {
+  const { byName, lease } = await turnTools(context, listener.service, {
     desktop: { linkedDevice: true },
   });
 
@@ -219,6 +264,10 @@ test('each tool × the switches: carried out only as far as the device allows', 
     }
   }
   assert.equal(await rig.typed(), '');
+  // A refused focus is reported as not focused, not as "may have changed".
+  const refusedFocus = await call(byName, 'focus_window', everyTool[2][1]);
+  assert.match(refusedFocus.text, /^Not focused: /);
+  assert.doesNotMatch(refusedFocus.text, /may have changed/);
 
   // Both: every tool does its work on the device.
   assert.equal((await rig.switches('allow', 'input', '15m')).status, 0);
@@ -258,6 +307,31 @@ test('each tool × the switches: carried out only as far as the device allows', 
   assert.equal(large.ok, true, large.text);
   assert.equal(JSON.parse(large.text).image_scale, 0.5);
 
+  // The same acting call delivered twice (the same tool-use ID): done once.
+  await rig.control({});
+  const typedBefore = await rig.typed();
+  const typeTool = byName.get('type_text_active_window')!;
+  const once = { text: 'once', window_address: window };
+  const signal = new AbortController().signal;
+  await typeTool.execute('toolu_repeated', once, signal);
+  await typeTool.execute('toolu_repeated', once, signal);
+  assert.equal(await rig.typed(), typedBefore + 'once');
+  await typeTool.execute('toolu_another', once, signal);
+  assert.equal(await rig.typed(), typedBefore + 'onceonce');
+
+  // More calls at once than the listener carries: the rest are refused as
+  // busy, with nothing done.
+  await rig.control({ slowMs: { hyprctl: 1500 } });
+  const burst = await Promise.all(
+    Array.from({ length: 6 }, () =>
+      post(lease, { method: 'linked-desktop', requestId: 'burst', request: 'monitors' }),
+    ),
+  );
+  const statuses = burst.map((reply) => reply.status).sort();
+  assert.deepEqual(statuses, [200, 200, 200, 200, 429, 429]);
+  assert.match(String(burst.find((reply) => reply.status === 429)!.body.error), /busy/);
+  await rig.control({});
+
   // Hostile values from the model are refused by the bridge or the listener.
   for (const [name, parameters] of [
     ['type_text_active_window', { text: 'line\nbreak', window_address: window }],
@@ -293,6 +367,18 @@ test('each tool × the link: not connected, lost before and during a call', asyn
   await eventually(async () => !listener.link.connected, 30_000, 'the link to drop');
   const lost = await call(byName, 'list_windows', {});
   assert.match(lost.text, /the linked device is not connected/);
+
+  // A silent link (bytes held back): the listener's bound decides, and the
+  // agent hears that the device is not connected, not a bare timeout.
+  await rig.relay.restore();
+  await eventually(async () => listener.link.connected, 20_000, 'the link to connect again');
+  rig.relay.freeze();
+  const silent = await call(byName, 'list_windows', {});
+  assert.equal(silent.ok, false);
+  assert.match(silent.text, /the linked device is not connected/);
+  rig.relay.thaw();
+  await rig.relay.cut();
+  await eventually(async () => !listener.link.connected, 30_000, 'the silent link to drop');
 
   // Lost during typing: the agent is told it may or may not have happened.
   await rig.relay.restore();

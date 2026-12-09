@@ -35,7 +35,13 @@ import {
 } from '../../src/agents/session-tools-service.ts';
 import { serveAgentDesktopRequest } from '../../src/linked-desktop/agent-service.ts';
 import { DesktopLink } from '../../src/linked-desktop/link.ts';
-import { eventually, linkedHost, linkedRig, linkName } from '../../test/linked-desktop-rig.ts';
+import {
+  eventually,
+  linkedHost,
+  linkedRig,
+  linkName,
+  standInInstance,
+} from '../../test/linked-desktop-rig.ts';
 
 /** The fixtures' clean-up hooks, run at the end in reverse order. */
 const cleanups: (() => Promise<unknown>)[] = [];
@@ -97,6 +103,9 @@ async function main(): Promise<void> {
     'demo-turn',
     0,
     turn.signal,
+    // As AgentSessions grants it to a Claude Code turn whose
+    // claude-tools.json says linkedDevice.
+    { linkedDesktop: true },
   );
   const settings = parseClaudeToolSettings({ desktop: { linkedDevice: true } });
   const tools = bridgeTools({ sessionTools: lease }, settings);
@@ -110,10 +119,15 @@ async function main(): Promise<void> {
       .join(', ')}`,
   );
 
+  let callNumber = 0;
   const call = async (name: string, parameters: Record<string, unknown>) => {
     const tool = byName.get(name) as BridgeTool;
     try {
-      const result = await tool.execute('toolu_demo', parameters, new AbortController().signal);
+      // Each call its own tool-use ID, as Claude Code gives them: the
+      // listener answers a repeated acting call with its first reply.
+      callNumber += 1;
+      const toolUseId = `toolu_demo_${callNumber}`;
+      const result = await tool.execute(toolUseId, parameters, new AbortController().signal);
       if (typeof result === 'string') {
         detail(`${name} → ${short(result)}`);
         return result;
@@ -177,7 +191,7 @@ async function main(): Promise<void> {
   // second ago, which is what the device's file holds once the time is up.
   const file = join(rig.runtime, 'companion-link', 'permissions', linkName);
   const past = Math.floor(Date.now() / 1000) - 1;
-  await writeFile(file, `screen on\ninput until ${past}\n`);
+  await writeFile(file, `screen on\ninput until ${past}\nhyprland ${standInInstance}\n`);
   detail(`companion-link status → ${(await rig.switches('status')).stdout.toString().trim()}`);
   await call('type_text_active_window', { text: 'too late', window_address: window });
   await call('list_windows', {});

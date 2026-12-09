@@ -195,8 +195,25 @@ interface Lease {
   delivered: Set<string>;
   /** Replies by Pi tool-call ID, so a repeated call is answered only once. */
   receipts: Map<string, Promise<ToolReply>>;
+  /** Whether this turn may use the linked desktop (method `linked-desktop`). */
+  linkedDesktop: boolean;
+  /**
+   * Replies to the linked desktop's acting calls by their call identity (the
+   * tool-use ID and the request), so that a repeated delivery of the same
+   * call does not type, press or click twice. Bounded: the oldest go first.
+   */
+  desktopReceipts: Map<string, Promise<ToolReply>>;
   release(): void;
 }
+
+/** Acting linked-desktop calls remembered per turn (see `desktopReceipts`). */
+const maximumDesktopReceiptsPerTurn = 256;
+
+/**
+ * Linked-desktop calls carried at once, for all turns together: each is an
+ * ssh process and up to a few MiB of answer. More get a "busy" refusal.
+ */
+export const maximumConcurrentDesktopCalls = 4;
 
 /**
  * Local authenticated endpoint for Pi's session lifecycle tools. Each agent turn
@@ -210,6 +227,8 @@ export class SessionToolService {
   private starting?: Promise<string>;
   private origin = '';
   private closed = false;
+  /** Linked-desktop calls being carried now (`maximumConcurrentDesktopCalls`). */
+  private desktopCallsRunning = 0;
 
   constructor(private readonly host: SessionToolHost) {}
 
@@ -219,6 +238,12 @@ export class SessionToolService {
     turnId: string,
     depth: number,
     signal: AbortSignal,
+    /**
+     * `linkedDesktop`: this turn may use the linked desktop (a Claude Code
+     * turn with the desktop tools switched on for it, see
+     * AgentSessions.linkedDesktopFor). Default: no.
+     */
+    options: { linkedDesktop?: boolean } = {},
   ): Promise<{
     endpoint: string;
     token: string;
@@ -248,6 +273,8 @@ export class SessionToolService {
       actions: 0,
       delivered: new Set(),
       receipts: new Map(),
+      linkedDesktop: options.linkedDesktop === true,
+      desktopReceipts: new Map(),
       release,
     });
     signal.addEventListener('abort', release, { once: true });
@@ -263,7 +290,9 @@ export class SessionToolService {
         }
         if (capability === 'linked-desktop') {
           return (
-            this.host.linkedDesktop !== undefined && this.host.linkedDesktopAvailable?.() === true
+            options.linkedDesktop === true &&
+            this.host.linkedDesktop !== undefined &&
+            this.host.linkedDesktopAvailable?.() === true
           );
         }
         return true;
@@ -399,25 +428,79 @@ export class SessionToolService {
   }
 
   /**
-   * One call of the agents' desktop tools on a linked desktop. Not counted
+   * One call of the agents' desktop tools on a linked desktop. Only for a
+   * turn whose lease allows it (capability `linked-desktop`). Not counted
    * against the turn's session actions or receipts: a desktop task takes
    * many calls, and each has its own checks on the listener and the device.
-   * Only offered (capability `linked-desktop`) when the host has a link.
+   * Acting calls are answered once per call identity (`desktopReceipts`);
+   * at most `maximumConcurrentDesktopCalls` run at once.
    */
   private async linkedDesktop(
     lease: Lease,
     command: Record<string, unknown>,
     callerGone: AbortSignal,
   ): Promise<ToolReply> {
-    if (!this.host.linkedDesktop || this.host.linkedDesktopAvailable?.() !== true) {
-      throw new SessionToolError('unsupported', 'This Companion has no linked desktop', 409);
+    const host = this.host;
+    if (!lease.linkedDesktop || !host.linkedDesktop || host.linkedDesktopAvailable?.() !== true) {
+      throw new SessionToolError(
+        'unsupported',
+        'The linked desktop is not available to this conversation',
+        403,
+      );
     }
+
+    // A repeated delivery of an acting call gets the first call's reply.
+    const requestId = command.requestId;
+    const acting =
+      typeof command.request === 'string' &&
+      !['activewindow', 'monitors', 'clients', 'screenshot'].includes(command.request);
+    const receiptKey =
+      acting && typeof requestId === 'string' && requestId.length > 0 && requestId.length <= 200
+        ? `${command.request}:${requestId}`
+        : undefined;
+    if (receiptKey !== undefined) {
+      const previous = lease.desktopReceipts.get(receiptKey);
+      if (previous) {
+        return previous;
+      }
+    }
+
+    if (this.desktopCallsRunning >= maximumConcurrentDesktopCalls) {
+      return {
+        status: 429,
+        body: {
+          error:
+            'The linked desktop is busy with other requests; nothing was done. Run desktop actions one after another.',
+          code: 'busy',
+        },
+      };
+    }
+
     const signal = AbortSignal.any([lease.signal, callerGone]);
-    const reply = await this.host.linkedDesktop(command, signal);
-    if (reply.ok) {
-      return { status: 200, body: { answer: reply.answer } };
+    this.desktopCallsRunning += 1;
+    const reply = host
+      .linkedDesktop(command, signal)
+      .then((answer): ToolReply => {
+        if (answer.ok) {
+          return { status: 200, body: { answer: answer.answer } };
+        }
+        return { status: answer.httpStatus, body: { error: answer.message, code: answer.code } };
+      })
+      .finally(() => {
+        this.desktopCallsRunning -= 1;
+      });
+
+    if (receiptKey !== undefined) {
+      lease.desktopReceipts.set(
+        receiptKey,
+        reply.catch((error) => this.failure(error)),
+      );
+      if (lease.desktopReceipts.size > maximumDesktopReceiptsPerTurn) {
+        const oldest = lease.desktopReceipts.keys().next().value as string;
+        lease.desktopReceipts.delete(oldest);
+      }
     }
-    return { status: reply.httpStatus, body: { error: reply.message, code: reply.code } };
+    return reply;
   }
 
   /** Refuse work for a lease that was released or whose turn was cancelled. */

@@ -65,6 +65,13 @@ const keyPattern =
   'bracketright|backslash|grave)';
 export const keysPattern = new RegExp(`^(?:${modifierPattern}\\+){0,3}${keyPattern}$`);
 
+/**
+ * A window's region as the tools write it ("X,Y WxH"): coordinates without
+ * leading zeros, a positive size, at most five digits each.
+ */
+const regionPattern =
+  /^(0|-?[1-9][0-9]{0,4}),(0|-?[1-9][0-9]{0,4}) ([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$/;
+
 /** The largest coordinate either side accepts (five digits). */
 const maximumCoordinate = 99_999;
 
@@ -78,7 +85,7 @@ const allowedFields: Record<AgentRequestName, readonly string[]> = {
   clients: [],
   screenshot: ['scale', 'region'],
   focus: ['window'],
-  click: ['window', 'x', 'y'],
+  click: ['window', 'x', 'y', 'region'],
   key: ['window', 'keys'],
   type: ['window', 'text'],
 };
@@ -174,12 +181,29 @@ export function agentLinkRequest(call: Record<string, unknown>): LinkRequest {
     const window = windowOf(call.window);
     const x = coordinateOf(call.x, 'x');
     const y = coordinateOf(call.y, 'y');
-    // A safe integer as text: decimal digits after an optional minus sign,
+
+    // The window's region in the screenshot the point was chosen on, as
+    // "X,Y WxH"; the device clicks only while the window is exactly there.
+    const region = typeof call.region === 'string' ? regionPattern.exec(call.region) : null;
+    if (region === null) {
+      throw new AgentRequestError(
+        'click needs the region of the screenshot, such as 100,20 800x600',
+      );
+    }
+    const left = Number(region[1]);
+    const top = Number(region[2]);
+    const width = Number(region[3]);
+    const height = Number(region[4]);
+    if (x < left || y < top || x >= left + width || y >= top + height) {
+      throw new AgentRequestError('The point is outside the window');
+    }
+
+    // Safe integers as text: decimal digits after an optional minus sign,
     // never a leading zero (-0 is written as "0").
-    const point = `${x} ${y}\n`;
+    const lines = `${x} ${y}\n${left} ${top} ${width} ${height}\n`;
     return {
       word: 'click',
-      input: Buffer.concat([windowLine(window), Buffer.from(point, 'ascii')]),
+      input: Buffer.concat([windowLine(window), Buffer.from(lines, 'ascii')]),
       keepInputOpen: true,
       timeLimitMs: actionTimeLimitMs,
     };

@@ -82,6 +82,7 @@ import {
   type PreviousSession,
 } from './types.ts';
 import type { AgentDesktopReply } from '../linked-desktop/agent-service.ts';
+import { loadClaudeToolSettings } from './claude/parity/settings.ts';
 
 /** Serves one call of the agents' desktop tools through the linked desktop's link. */
 export type LinkedDesktopHost = (
@@ -397,6 +398,26 @@ export class AgentSessions implements InspectableModule {
    */
   setLinkedDesktopHost(host: LinkedDesktopHost | undefined): void {
     this.linkedDesktopHost = host;
+  }
+
+  /**
+   * Whether a turn of this harness may use the linked desktop: only a
+   * Claude Code turn, only with a link, and only while the agent
+   * directory's claude-tools.json says `"desktop": { "linkedDevice": true }`
+   * (read for every turn, as the bridge reads it). Any other turn's lease
+   * neither announces nor accepts the `linked-desktop` method. An invalid
+   * file means no: the bridge then fails the turn visibly anyway.
+   */
+  private async linkedDesktopFor(harness: AgentHarness | undefined): Promise<boolean> {
+    if (this.linkedDesktopHost === undefined || harness !== 'claude-code') {
+      return false;
+    }
+    try {
+      const settings = await loadClaudeToolSettings(this.directory);
+      return settings.desktop?.linkedDevice === true;
+    } catch {
+      return false;
+    }
   }
 
   /** Install (or clear) the UI connection that can hold composer drafts. */
@@ -1942,6 +1963,7 @@ export class AgentSessions implements InspectableModule {
           turnId,
           session.depth,
           session.controller.signal,
+          { linkedDesktop: await this.linkedDesktopFor(session.view.harness) },
         );
       } catch (error) {
         session.controller.signal.throwIfAborted();

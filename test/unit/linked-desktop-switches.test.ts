@@ -29,6 +29,7 @@ import {
   linkedRig,
   linkName,
   standInDevice,
+  standInInstance,
   switchCommand,
   type StandInDevice,
 } from '../linked-desktop-rig.ts';
@@ -47,7 +48,7 @@ const requests: { word: string; input: string; needs: 'screen' | 'input' }[] = [
   { word: 'type', input: `${window}\n5\nhello`, needs: 'input' },
   { word: 'key-return', input: `${window}\n`, needs: 'input' },
   { word: 'key', input: `${window}\nctrl+l\n`, needs: 'input' },
-  { word: 'click', input: `${window}\n110 100\n`, needs: 'input' },
+  { word: 'click', input: `${window}\n110 100\n100 80 800 600\n`, needs: 'input' },
   { word: 'focus', input: `${window}\n`, needs: 'input' },
 ];
 
@@ -83,6 +84,9 @@ function switchFile(device: StandInDevice, name = linkName): string {
   return join(device.runtime, 'companion-link', 'permissions', name);
 }
 
+/** The switch file's last line for the stand-in's graphical login. */
+const instanceLine = `hyprland ${standInInstance}\n`;
+
 async function writeSwitches(device: StandInDevice, text: string): Promise<void> {
   await mkdir(join(device.runtime, 'companion-link', 'permissions'), {
     recursive: true,
@@ -111,22 +115,29 @@ test('every request needs its switch: carried out only while it is on', async (c
     },
     {
       name: 'screen only',
-      prepare: () => writeSwitches(device, 'screen on\ninput off\n'),
+      prepare: () => writeSwitches(device, 'screen on\ninput off\n' + instanceLine),
       allowed: { screen: true, input: false },
     },
     {
       name: 'input until a time to come, screen off',
-      prepare: () => writeSwitches(device, `screen off\ninput until ${nowSeconds() + 600}\n`),
+      prepare: () =>
+        writeSwitches(device, `screen off\ninput until ${nowSeconds() + 600}\n` + instanceLine),
       allowed: { screen: false, input: true },
     },
     {
       name: 'both, input until logout',
-      prepare: () => writeSwitches(device, 'screen on\ninput session\n'),
+      prepare: () => writeSwitches(device, 'screen on\ninput session\n' + instanceLine),
       allowed: { screen: true, input: true },
     },
     {
+      name: 'both on, but set in another graphical login',
+      prepare: () => writeSwitches(device, 'screen on\ninput session\nhyprland earlier-login\n'),
+      allowed: { screen: false, input: false },
+    },
+    {
       name: 'input whose time has run out',
-      prepare: () => writeSwitches(device, `screen on\ninput until ${nowSeconds() - 1}\n`),
+      prepare: () =>
+        writeSwitches(device, `screen on\ninput until ${nowSeconds() - 1}\n` + instanceLine),
       allowed: { screen: true, input: false },
     },
   ];
@@ -160,30 +171,51 @@ test('switches that cannot be told refuse every request ("cannot tell")', async 
   const device = await standInDevice(context, { switchesOn: false });
   const later = nowSeconds() + 600;
 
+  const good = 'screen on\ninput session\n' + instanceLine;
   const broken: [string, () => Promise<void>][] = [
-    ['an unknown screen value', () => writeSwitches(device, `screen yes\ninput until ${later}\n`)],
-    ['an unknown input value', () => writeSwitches(device, 'screen on\ninput always\n')],
-    ['a third line', () => writeSwitches(device, 'screen on\ninput session\nscreen on\n')],
-    ['one line only', () => writeSwitches(device, 'screen on\n')],
-    ['no final newline', () => writeSwitches(device, 'screen on\ninput session')],
+    [
+      'an unknown screen value',
+      () => writeSwitches(device, `screen yes\ninput until ${later}\n` + instanceLine),
+    ],
+    [
+      'an unknown input value',
+      () => writeSwitches(device, 'screen on\ninput always\n' + instanceLine),
+    ],
+    ['a fourth line', () => writeSwitches(device, good + 'screen on\n')],
+    ['an empty fourth line, then more', () => writeSwitches(device, good + '\nscreen on\n')],
+    [
+      'two lines only (an earlier version)',
+      () => writeSwitches(device, 'screen on\ninput session\n'),
+    ],
+    ['no final newline', () => writeSwitches(device, good.slice(0, -1))],
+    [
+      'a NUL byte in a value',
+      () => writeSwitches(device, 'screen on\ninput ses\u0000sion\n' + instanceLine),
+    ],
     [
       'a leading zero in the time',
-      () => writeSwitches(device, `screen on\ninput until 0${later}\n`),
+      () => writeSwitches(device, `screen on\ninput until 0${later}\n` + instanceLine),
     ],
     ['an empty file', () => writeSwitches(device, '')],
     ['a very long line', () => writeSwitches(device, 'screen on' + ' '.repeat(10_000) + '\n')],
     [
       'an unreadable file',
       async () => {
-        await writeSwitches(device, 'screen on\ninput session\n');
+        await writeSwitches(device, good);
         await chmod(switchFile(device), 0o000);
+      },
+    ],
+    [
+      'a directory',
+      async () => {
+        await mkdir(switchFile(device), { recursive: true });
       },
     ],
     [
       'a symbolic link',
       async () => {
         const target = join(device.directory, 'elsewhere');
-        await writeFile(target, 'screen on\ninput session\n');
+        await writeFile(target, good);
         await mkdir(join(device.runtime, 'companion-link', 'permissions'), { recursive: true });
         await symlink(target, switchFile(device));
       },
@@ -201,7 +233,7 @@ test('switches that cannot be told refuse every request ("cannot tell")', async 
         `${name}: ${request.word}`,
       );
     }
-    await rm(switchFile(device), { force: true });
+    await rm(switchFile(device), { force: true, recursive: true });
   }
   assert.deepEqual(await programs(device), []);
 });
@@ -292,14 +324,24 @@ test('the switches of the server that asks: told by its key, or refused', async 
   }
 });
 
-/** Run the real companion-link command on the device. */
-function companionLink(device: StandInDevice, args: string[], keys = device.authorizedKeys) {
+/**
+ * Run the real companion-link command on the device, in its desktop session
+ * (`instance`, the stand-in's Hyprland instance) unless told otherwise
+ * (`instance: null`: from outside the desktop session).
+ */
+function companionLink(
+  device: StandInDevice,
+  args: string[],
+  keys = device.authorizedKeys,
+  instance: string | null = standInInstance,
+) {
   const child = spawn(switchCommand, args, {
     env: {
       PATH: '/usr/bin:/bin',
       HOME: device.directory,
       XDG_RUNTIME_DIR: device.runtime,
       COMPANION_LINK_KEYS: keys,
+      ...(instance === null ? {} : { HYPRLAND_INSTANCE_SIGNATURE: instance }),
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -316,7 +358,7 @@ test('companion-link: each form, its file, and wrong arguments', async (context)
 
   result = await run('allow', 'screen');
   assert.equal(result.stdout.toString(), `${linkName}: screen\n`);
-  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen on\ninput off\n');
+  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen on\ninput off\n' + instanceLine);
 
   // Durations: an end time that far from now, as a clock time in status.
   for (const [duration, seconds] of [
@@ -327,7 +369,7 @@ test('companion-link: each form, its file, and wrong arguments', async (context)
     const before = nowSeconds();
     result = await run('allow', 'input', duration);
     assert.equal(result.status, 0, result.stderr);
-    const [, until] = /^screen on\ninput until ([0-9]+)\n$/.exec(
+    const [, until] = /^screen on\ninput until ([0-9]+)\nhyprland stand-in-signature\n$/.exec(
       await readFile(switchFile(device), 'utf8'),
     )!;
     assert.ok(Number(until) >= before + seconds && Number(until) <= nowSeconds() + seconds);
@@ -337,7 +379,10 @@ test('companion-link: each form, its file, and wrong arguments', async (context)
 
   result = await run(linkName, 'allow', 'input', 'session');
   assert.equal(result.stdout.toString(), `${linkName}: screen, input until logout\n`);
-  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen on\ninput session\n');
+  assert.equal(
+    await readFile(switchFile(device), 'utf8'),
+    'screen on\ninput session\n' + instanceLine,
+  );
 
   result = await run('deny', 'screen');
   assert.equal(result.stdout.toString(), `${linkName}: input until logout\n`);
@@ -346,7 +391,10 @@ test('companion-link: each form, its file, and wrong arguments', async (context)
   await run('allow', 'screen');
   result = await run('deny', 'all');
   assert.equal(result.stdout.toString(), `${linkName}: off\n`);
-  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen off\ninput off\n');
+  assert.equal(
+    await readFile(switchFile(device), 'utf8'),
+    'screen off\ninput off\n' + instanceLine,
+  );
 
   // The file and its directories are this user's alone; no draft is left.
   const permissions = join(device.runtime, 'companion-link', 'permissions');
@@ -356,16 +404,38 @@ test('companion-link: each form, its file, and wrong arguments', async (context)
   assert.deepEqual((await readdir(permissions)).sort(), ['.lock', linkName]);
 
   // A time that has run out shows as off.
-  await writeSwitches(device, `screen on\ninput until ${nowSeconds() - 5}\n`);
+  await writeSwitches(device, `screen on\ninput until ${nowSeconds() - 5}\n` + instanceLine);
   result = await run('status');
   assert.equal(result.stdout.toString(), `${linkName}: screen\n`);
 
+  // Switches of another graphical login show as off.
+  await writeSwitches(device, 'screen on\ninput session\nhyprland earlier-login\n');
+  result = await run('status');
+  assert.equal(result.stdout.toString(), `${linkName}: off\n`);
+
+  // Outside the desktop session: allow is refused, deny works (writes off),
+  // status cannot compare the login.
+  result = await companionLink(device, ['allow', 'screen'], undefined, null);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /allow must run inside your desktop session/);
+  result = await companionLink(device, ['status'], undefined, null);
+  assert.match(
+    result.stdout.toString(),
+    /cannot tell \(run companion-link in your desktop session/,
+  );
+  result = await companionLink(device, ['deny', 'screen'], undefined, null);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    await readFile(switchFile(device), 'utf8'),
+    'screen off\ninput off\nhyprland unknown\n',
+  );
+
   // A broken file shows "cannot tell"; a change starts again from off.
-  await writeSwitches(device, 'screen maybe\ninput session\n');
+  await writeSwitches(device, 'screen maybe\ninput session\n' + instanceLine);
   result = await run('status');
   assert.match(result.stdout.toString(), new RegExp(`^${linkName}: cannot tell \\(`));
   result = await run('allow', 'screen');
-  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen on\ninput off\n');
+  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen on\ninput off\n' + instanceLine);
 
   // Wrong arguments: usage, status 64, nothing changed.
   const before = await readFile(switchFile(device), 'utf8');
@@ -383,6 +453,7 @@ test('companion-link: each form, its file, and wrong arguments', async (context)
     ['switch', 'on'],
     ['Bad_Name', 'status'],
     ['../x', 'status'],
+    ['help', 'allow', 'screen'],
   ]) {
     result = await run(...args);
     assert.equal(result.status, 64, args.join(' '));
@@ -393,21 +464,36 @@ test('companion-link: each form, its file, and wrong arguments', async (context)
   result = await run('other', 'allow', 'screen');
   assert.equal(result.status, 1);
   assert.match(result.stderr, /no link named other/);
+
+  // A directory where the switch file belongs: the change fails, and says so.
+  await rm(switchFile(device));
+  await mkdir(switchFile(device));
+  result = await run('deny', 'all');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /cannot write the switches of test/);
+  assert.deepEqual(await readdir(switchFile(device)), []);
 });
 
 test('companion-link: several links, each with its own switches', async (context) => {
   const device = await standInDevice(context, { switchesOn: false });
   const keys = join(device.keys, 'several');
+  // A comment line, two invalid names (a typo, a reserved word) and a last
+  // line without a newline.
   await writeFile(
     keys,
     'restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOffice companion-link:office\n' +
       '# restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOld companion-link:old\n' +
-      'restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHome companion-link:home\n',
+      'restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITypo companion-link:Bad_Name\n' +
+      'restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWord companion-link:status\n' +
+      'restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHome companion-link:home',
   );
   const run = (...args: string[]) => companionLink(device, args, keys);
 
+  // The invalid lines are reported and left out; the others still work.
   let result = await run('status');
   assert.equal(result.stdout.toString(), 'office: off\nhome: off\n');
+  assert.match(result.stderr, /ignored: .*companion-link:Bad_Name/);
+  assert.match(result.stderr, /ignored: .*companion-link:status/);
 
   // `allow` needs a name now; `deny` without one switches every link off.
   result = await run('allow', 'screen');
@@ -443,20 +529,32 @@ test('companion-link: concurrent changes each leave a whole file', async (contex
       }
     }
   })();
-  for (let index = 0; index < 20; index += 1) {
+  // The first use after login: no directory exists yet, and every
+  // invocation may try to create it at the same moment.
+  for (let index = 0; index < 40; index += 1) {
     const args = index % 2 === 0 ? ['allow', 'screen'] : ['allow', 'input', 'session'];
     changes.push(companionLink(device, args));
   }
-  await Promise.all(changes);
+  const results = (await Promise.all(changes)) as { status: number | null; stderr: string }[];
+  for (const result of results) {
+    assert.equal(result.status, 0, result.stderr);
+  }
   reading = false;
   await reader;
 
   // Every version a reader saw was a whole file.
   for (const text of seen) {
-    assert.match(text, /^screen (on|off)\ninput (off|session)\n$/, JSON.stringify(text));
+    assert.match(
+      text,
+      /^screen (on|off)\ninput (off|session)\nhyprland stand-in-signature\n$/,
+      JSON.stringify(text),
+    );
   }
   // Each change read the other's result under the lock: both are on.
-  assert.equal(await readFile(switchFile(device), 'utf8'), 'screen on\ninput session\n');
+  assert.equal(
+    await readFile(switchFile(device), 'utf8'),
+    'screen on\ninput session\n' + instanceLine,
+  );
 });
 
 test('through a real sshd: two links, each server held to its own switches', async (context) => {

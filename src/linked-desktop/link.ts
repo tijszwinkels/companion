@@ -244,11 +244,14 @@ export class DesktopLink extends EventEmitter {
   }
 
   /**
-   * Whether the device's latest answer to a request that looks at its
-   * screen was "the screen is switched off on this computer". It is only
-   * what the device last said: the server learns the switches only when it
-   * asks. TypingWithoutLink uses it to name the reason a frame has no
-   * screenshot.
+   * Whether the device's latest answer to a request of the listener's own
+   * (the screenshot at the end of speech, the focus check before typing)
+   * that looks at its screen was "the screen is switched off on this
+   * computer". Only `run`/`runFor` update it, never the agents' calls
+   * (`carry`), so an agent looking at the screen cannot change the reason
+   * shown for speech. It is only what the device last said: the server
+   * learns the switches only when it asks. TypingWithoutLink uses it to name
+   * the reason a frame has no screenshot.
    */
   screenSwitchedOff = false;
 
@@ -579,7 +582,16 @@ export class DesktopLink extends EventEmitter {
   ): Promise<Buffer> {
     // Refused calls never reach the link (requests.ts).
     const request = linkRequestFor(file, args, window);
-    return this.carry(request, signal, maxBuffer, file);
+    try {
+      const answer = await this.carry(request, signal, maxBuffer, file);
+      this.noteScreenSwitch(request.word, undefined);
+      return answer;
+    } catch (error) {
+      if (error instanceof LinkUnavailableError || error instanceof LinkedDeviceError) {
+        this.noteScreenSwitch(request.word, error);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -691,7 +703,6 @@ export class DesktopLink extends EventEmitter {
       throw signal.reason;
     }
     const failure = this.failureOf(outcome, limit, request.timeLimitMs, tooLong, errors, label);
-    this.noteScreenSwitch(request.word, failure);
     if (failure !== undefined) {
       // Which request failed: for `key-return` the keystroke may have been
       // made even though its answer was lost (TypingThroughLink says so).

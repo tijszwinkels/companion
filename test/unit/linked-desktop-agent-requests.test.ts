@@ -69,6 +69,8 @@ test('clients and focus run exactly their programs; focus re-renders the address
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.toString(), 'ok\n');
     assert.deepEqual(await programCalls(device), [
+      ['hyprctl', '-j', 'locked'],
+      ['hyprctl', 'repl', exclusiveLayersLua],
       ['hyprctl', 'dispatch', `hl.dsp.focus({ window = "address:${window}" })`],
     ]);
   }
@@ -90,6 +92,19 @@ test('clients and focus run exactly their programs; focus re-renders the address
     assert.equal(result.status, refused, JSON.stringify(hostile));
   }
   assert.deepEqual(await programCalls(device), []);
+
+  // Not while the screen is locked or an exclusive layer holds the keyboard.
+  for (const [settings, message] of [
+    [{ locked: true }, /not focused: the screen is locked/],
+    [{ exclusiveLayers: ['launcher'] }, /not focused: the keyboard is in a layer surface/],
+  ] as const) {
+    await device.control(settings);
+    result = await ask(device, 'focus', `${window}\n`);
+    assert.equal(result.status, otherWindow);
+    assert.match(result.stderr, message);
+  }
+  const dispatched = (await programCalls(device)).filter((call) => call[1] === 'dispatch');
+  assert.deepEqual(dispatched, []);
 });
 
 test('click: the window, the point and the pointer are checked; then one click', async (context) => {
@@ -97,7 +112,8 @@ test('click: the window, the point and the pointer are checked; then one click',
 
   // A point inside the window (100,80 800x600): moved there, checked,
   // clicked. The Lua holds the numbers the script printed itself.
-  let result = await ask(device, 'click', `${window}\n110 100\n`);
+  const rectangle = '100 80 800 600';
+  let result = await ask(device, 'click', `${window}\n110 100\n${rectangle}\n`);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(await clicks(device), 'click 110,100\n');
   const pointer = join(device.directory, 'companion-link-pointer');
@@ -106,28 +122,39 @@ test('click: the window, the point and the pointer are checked; then one click',
     ['hyprctl', '-j', 'activewindow'],
     ['companion-link-pointer', '--check'],
     ['hyprctl', 'dispatch', 'hl.dsp.cursor.move({ x = 110, y = 100 })'],
-    ['hyprctl', '-j', 'cursorpos'],
     ...keyboardChecks(exclusiveLayersLua),
+    ['hyprctl', '-j', 'activewindow'],
+    ['hyprctl', '-j', 'cursorpos'],
     ['companion-link-pointer', '--left'],
   ]);
   assert.ok(existsSync(pointer));
 
-  // Refused before the pointer moves: outside the window, another window,
-  // a locked screen, an exclusive layer.
+  // Refused before the pointer moves: another window, the window moved or
+  // resized since the screenshot, a locked screen, an exclusive layer.
   const refusals: [string, Record<string, unknown>, string, RegExp][] = [
-    ['left of the window', {}, `${window}\n99 100\n`, /the point is outside the window/],
-    ['below the window', {}, `${window}\n110 680\n`, /the point is outside the window/],
-    ['another window', {}, '0x1234\n110 100\n', /another window is in front/],
+    ['another window', {}, `0x1234\n110 100\n${rectangle}\n`, /another window is in front/],
+    [
+      'the window moved',
+      {},
+      `${window}\n110 100\n101 80 800 600\n`,
+      /the window moved or changed size/,
+    ],
+    [
+      'the window resized',
+      {},
+      `${window}\n110 100\n100 80 800 601\n`,
+      /the window moved or changed size/,
+    ],
     [
       'a locked screen',
       { locked: true },
-      `${window}\n110 100\n`,
+      `${window}\n110 100\n${rectangle}\n`,
       /not clicked: the screen is locked/,
     ],
     [
       'an exclusive layer',
       { exclusiveLayers: ['launcher'] },
-      `${window}\n110 100\n`,
+      `${window}\n110 100\n${rectangle}\n`,
       /not clicked: the keyboard is in a layer surface/,
     ],
   ];
@@ -144,7 +171,7 @@ test('click: the window, the point and the pointer are checked; then one click',
 
   // The pointer did not land where it was sent: no click.
   await device.control({ pointerOffset: [1, 0] });
-  result = await ask(device, 'click', `${window}\n110 100\n`);
+  result = await ask(device, 'click', `${window}\n110 100\n${rectangle}\n`);
   assert.equal(result.status, otherWindow);
   assert.match(result.stderr, /the pointer is not where it was moved/);
 
@@ -161,9 +188,9 @@ test('click: the window, the point and the pointer are checked; then one click',
       pid: 4242,
     },
   });
-  result = await ask(device, 'click', `${window}\n5 5\n`);
+  result = await ask(device, 'click', `${window}\n5 5\n0 0 9999 9999\n`);
   assert.equal(result.status, otherWindow);
-  assert.match(result.stderr, /the point is outside the window/);
+  assert.match(result.stderr, /the window moved or changed size/);
   assert.equal(await clicks(device), 'click 110,100\n');
 
   // Hostile points: refused before anything runs.
@@ -182,14 +209,26 @@ test('click: the window, the point and the pointer are checked; then one click',
     '110',
     '',
   ]) {
-    result = await ask(device, 'click', `${window}\n${point}\n`);
+    result = await ask(device, 'click', `${window}\n${point}\n${rectangle}\n`);
     assert.equal(result.status, refused, point);
+  }
+  // Hostile or impossible rectangles, and points outside the rectangle.
+  for (const [point, box] of [
+    ['110 100', '100 80 800'],
+    ['110 100', '100 80 800 0'],
+    ['110 100', '100 80 800 600; id'],
+    ['110 100', '0100 80 800 600'],
+    ['99 100', rectangle],
+    ['110 680', rectangle],
+  ]) {
+    result = await ask(device, 'click', `${window}\n${point}\n${box}\n`);
+    assert.equal(result.status, refused, `${point} / ${box}`);
   }
   assert.deepEqual(await programCalls(device), []);
 
   // No pointer helper beside the entry script: nothing moves.
   await rm(pointer);
-  result = await ask(device, 'click', `${window}\n110 100\n`);
+  result = await ask(device, 'click', `${window}\n110 100\n${rectangle}\n`);
   assert.equal(result.status, otherWindow);
   assert.match(result.stderr, /no pointer helper on this computer/);
   const programs = (await programCalls(device)).map((call) => call.slice(0, 2).join(' '));
@@ -257,14 +296,14 @@ test('the listener sends exactly these bytes for a call, or refuses it', () => {
     true,
   ]);
   assert.deepEqual(text({ request: 'focus', window }), ['focus', `${window}\n`, true]);
-  assert.deepEqual(text({ request: 'click', window, x: -20, y: 0 }), [
+  assert.deepEqual(text({ request: 'click', window, x: -20, y: 0, region: '-30,0 800x600' }), [
     'click',
-    `${window}\n-20 0\n`,
+    `${window}\n-20 0\n-30 0 800 600\n`,
     true,
   ]);
-  assert.deepEqual(text({ request: 'click', window, x: -0, y: 5 }), [
+  assert.deepEqual(text({ request: 'click', window, x: -0, y: 5, region: '0,0 10x10' }), [
     'click',
-    `${window}\n0 5\n`,
+    `${window}\n0 5\n0 0 10 10\n`,
     true,
   ]);
   assert.deepEqual(text({ request: 'key', window, keys: 'ctrl+l' }), [
@@ -293,10 +332,14 @@ test('the listener sends exactly these bytes for a call, or refuses it', () => {
     { request: 'focus', window: `${window}\n` },
     { request: 'focus', window: '0x5a5a5a5a5a5a5a5a' },
     { request: 'focus', window: 1 },
-    { request: 'click', window, x: 1.5, y: 1 },
-    { request: 'click', window, x: '1', y: 1 },
-    { request: 'click', window, x: 100_000, y: 1 },
-    { request: 'click', window, x: 1 },
+    { request: 'click', window, x: 1.5, y: 1, region: '0,0 10x10' },
+    { request: 'click', window, x: '1', y: 1, region: '0,0 10x10' },
+    { request: 'click', window, x: 100_000, y: 1, region: '0,0 10x10' },
+    { request: 'click', window, x: 1, region: '0,0 10x10' },
+    { request: 'click', window, x: 1, y: 1 },
+    { request: 'click', window, x: 10, y: 1, region: '0,0 10x10' },
+    { request: 'click', window, x: 1, y: 1, region: '00,0 10x10' },
+    { request: 'click', window, x: 1, y: 1, region: '0,0 10x10\n' },
     { request: 'key', window, keys: 'ctrl+ctrl+l' },
     { request: 'key', window, keys: 'ctrl+l\nReturn' },
     { request: 'key', window, keys: 'Return;id' },

@@ -61,6 +61,9 @@ export const entryScript = join(root, 'integrations/linked-desktop/companion-lin
 /** The switch command as the repository ships it. */
 export const switchCommand = join(root, 'integrations/linked-desktop/companion-link');
 
+/** The stand-in device's Hyprland instance (its session variables). */
+export const standInInstance = 'stand-in-signature';
+
 /**
  * The link name of the rig's server key on the stand-in device: its key
  * line ends with the comment "companion-link:test".
@@ -183,12 +186,23 @@ export async function standInDevice(
   const linkEnvironment = { COMPANION_LINK_KEYS: authorizedKeys, XDG_RUNTIME_DIR: runtime };
 
   /**
-   * Run the real `companion-link` command on the stand-in device. Resolves
-   * with its status and output.
+   * Run the real `companion-link` command on the stand-in device, as in its
+   * desktop session (the stand-in Hyprland instance). Resolves with its
+   * status and output.
    */
   function switches(...args: string[]) {
+    return switchesIn(standInInstance, ...args);
+  }
+
+  /** `switches` as in the desktop session of another Hyprland instance. */
+  function switchesIn(instance: string, ...args: string[]) {
     const child = spawn(switchCommand, args, {
-      env: { PATH: '/usr/bin:/bin', HOME: directory, ...linkEnvironment },
+      env: {
+        PATH: '/usr/bin:/bin',
+        HOME: directory,
+        HYPRLAND_INSTANCE_SIGNATURE: instance,
+        ...linkEnvironment,
+      },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     return collect(child, '', {}).finished;
@@ -275,6 +289,7 @@ export async function standInDevice(
     authorizedKeys,
     userAuth,
     switches,
+    switchesIn,
     calls,
     typed,
     control,

@@ -1267,7 +1267,11 @@ listener with a link gets six tools that act on the device:
 and `type_text_active_window`, `press_keys_active_window`. The bridge sends
 each call to the listener's session-tool endpoint (method `linked-desktop`,
 the turn's lease; announced by the lease capability `linked-desktop` only
-when the listener has a link); the listener checks it
+when the listener has a link and the turn is a Claude Code turn whose
+`claude-tools.json` the listener read with `linkedDevice`; any other lease
+is refused); at most four calls run at once (more are refused as busy), and
+an acting call repeated with the same tool-use ID is carried out once; the
+listener checks it
 (`src/linked-desktop/agent-requests.ts`) and carries it through its one
 link (`agent-service.ts`). The bridge opens no connection to the device. A
 call ends with the link request's own bound, the turn's end, or the bridge
