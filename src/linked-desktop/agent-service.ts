@@ -24,8 +24,15 @@ import { LinkedDeviceError, LinkUnavailableError, statusesBeforeAnyInput } from 
 import type { DesktopLink } from './link.ts';
 import { screenRequestWords } from './requests.ts';
 
-/** The largest answer: a screenshot of 1280 pixels a side (PNG), or a long window list. */
+/** The largest answer to a request that looks: a screenshot of 1280 pixels a side, a long window list. */
 const maximumAnswerBytes = 4 * 1024 * 1024;
+
+/**
+ * The largest answer to a request that acts: its programs print a word at
+ * most ("ok"). Kept small, because the listener remembers each acting
+ * call's reply for the whole turn (session-tools-service.ts).
+ */
+const maximumActingAnswerBytes = 16 * 1024;
 
 /** What the endpoint answers, as its HTTP status and JSON body. */
 export type AgentDesktopReply =
@@ -35,14 +42,17 @@ export type AgentDesktopReply =
       /**
        * `invalid`: the listener refused the call's values.
        * `not-connected`: the link could not carry it (never connected, lost,
-       * or no answer in time); for an acting request the action may or may
-       * not have happened when the link was lost during it.
+       * or no answer in time), and nothing was sent or only a request that
+       * looks was lost.
+       * `unconfirmed`: an acting request had left when the link was lost:
+       * it may or may not have happened.
        * `switched-off`: the switch is off on the device (or cannot be told).
        * `refused`: the device refused before doing anything (another window
        * in front, a locked screen, …).
        * `device-failed`: the device's program failed or was stopped.
        */
-      code: 'invalid' | 'not-connected' | 'switched-off' | 'refused' | 'device-failed';
+      code:
+        'invalid' | 'not-connected' | 'unconfirmed' | 'switched-off' | 'refused' | 'device-failed';
       message: string;
       httpStatus: number;
     };
@@ -76,7 +86,10 @@ export async function serveAgentDesktopRequest(
   }
 
   try {
-    const answer = await link.carry(request, signal, maximumAnswerBytes, request.word);
+    const bound = screenRequestWords.has(request.word)
+      ? maximumAnswerBytes
+      : maximumActingAnswerBytes;
+    const answer = await link.carry(request, signal, bound, request.word);
     return { ok: true, answer: answer.toString('base64') };
   } catch (error) {
     // The turn ended or the bridge gave up: the caller answers that.
@@ -91,7 +104,12 @@ export async function serveAgentDesktopRequest(
       const message = unknownOutcome
         ? `Delivery unconfirmed: ${error.message}. The link was lost during the request, so it may or may not have happened: take a fresh screenshot before anything else. Do not retry in a loop.`
         : `Not done: ${error.message}. Do not retry in a loop.`;
-      return { ok: false, code: 'not-connected', message, httpStatus: 503 };
+      return {
+        ok: false,
+        code: unknownOutcome ? 'unconfirmed' : 'not-connected',
+        message,
+        httpStatus: 503,
+      };
     }
     if (error instanceof LinkedDeviceError) {
       if (error.switchedOff) {

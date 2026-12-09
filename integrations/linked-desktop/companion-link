@@ -102,7 +102,12 @@ links=()
 # the name (such a link cannot be switched on: its switches name one key).
 declare -A link_keys=()
 read_links() {
+  # `deny` without a name must still reach what is stored, even without a
+  # key file or with no link left in it (see the targets below).
   if [[ ! -f $keys_file ]]; then
+    if [[ -n $deny_everything ]]; then
+      return
+    fi
     fail "no key file $keys_file (see README.md, Installation)"
   fi
   local line
@@ -130,7 +135,7 @@ read_links() {
       fi
     fi
   done <"$keys_file"
-  if ((${#links[@]} == 0)); then
+  if ((${#links[@]} == 0)) && [[ -z $deny_everything ]]; then
     fail "no link in $keys_file: each server's key line must end with companion-link:NAME"
   fi
 }
@@ -191,6 +196,11 @@ case "$verb" in
   *) usage ;;
 esac
 
+# `deny` without a name: every link, also those only stored (see below).
+deny_everything=''
+if [[ $verb == deny && -z $name ]]; then
+  deny_everything=yes
+fi
 read_links
 
 # The links this command acts on.
@@ -230,7 +240,7 @@ permissions=$directory/permissions
 # `deny` without a name also reaches switches stored for links that are no
 # longer in the key file (a server removed during this login), so that none
 # comes back to life when its key line returns.
-if [[ $verb == deny && -z $name && -d $permissions && -O $permissions ]]; then
+if [[ -n $deny_everything && -d $permissions && -O $permissions ]]; then
   for path in "$permissions"/*; do
     stored=${path##*/}
     if [[ -f $path && $stored =~ $link_name_pattern && " ${targets[*]} " != *" $stored "* ]]; then
@@ -260,13 +270,14 @@ read_switches() {
   stored_until=''
   stored_instance=''
   stored_key=''
-  if [[ ! -e $directory && ! -L $directory ]] || [[ ! -e $permissions && ! -L $permissions ]]; then
-    return
-  fi
-  # Searchable and readable too: otherwise a missing file would only mean
-  # that it cannot be seen.
+  # Each directory, outer first: missing means off; it must be this user's,
+  # searchable and readable, otherwise a missing child would only mean that
+  # it cannot be seen.
   local place
   for place in "$directory" "$permissions"; do
+    if [[ ! -e $place && ! -L $place ]]; then
+      return
+    fi
     if [[ -L $place || ! -d $place || ! -O $place || ! -x $place || ! -r $place ]]; then
       problem="$place is not a directory of this user"
       return

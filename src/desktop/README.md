@@ -1194,10 +1194,12 @@ the device, switching access off and removing it are described in the
 [linked desktop guide](../../integrations/linked-desktop/README.md).
 Without the option nothing changes.
 
-**Experimental.** The device's side (entry script, requests, service file)
-has been tried on a real Hyprland 0.56 desktop through `ssh localhost`; the
-listener's link code has run against a stand-in device only (stand-in
-`hyprctl`, `grim` and `wtype` behind a real OpenSSH server). It **does not
+**Experimental.** The device's screenshot and typing requests (as before
+the switches) have been tried on a real Hyprland 0.56 desktop through `ssh
+localhost`; the switches, the agents' requests and tools, the service
+template and the listener's link code have run against a stand-in device
+only (stand-in `hyprctl`, `grim`, `wtype` and pointer helper behind a real
+OpenSSH server). It **does not
 check that the listening browser and the linked device are the same
 machine**: there is one link, and speech from any paired browser takes its
 screenshot from, and types on, the linked device. Binding a browser to its

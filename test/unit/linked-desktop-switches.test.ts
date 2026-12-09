@@ -288,9 +288,18 @@ test('switches that cannot be told refuse every request ("cannot tell")', async 
     assert.equal(result.status, switchedOff, `unsearchable: ${request.word}`);
     assert.match(result.stderr, /cannot tell whether .*is not a directory of this user/);
   }
-  const status = await companionLink(device, ['status']);
+  let status = await companionLink(device, ['status']);
   assert.match(status.stdout.toString(), /cannot tell/);
   await chmod(permissions, 0o700);
+
+  // The same for the outer directory.
+  const outer = join(device.runtime, 'companion-link');
+  await chmod(outer, 0o600);
+  status = await companionLink(device, ['status']);
+  assert.match(status.stdout.toString(), /cannot tell/);
+  const refused = await ask(device, 'activewindow', '');
+  assert.match(refused.stderr, /cannot tell whether/);
+  await chmod(outer, 0o700);
   await rm(switchFile(device), { force: true });
   assert.deepEqual(await programs(device), []);
 });
@@ -618,6 +627,19 @@ test('companion-link: several links, each with its own switches', async (context
   result = await companionLink(device, ['deny', 'all'], withoutOffice);
   assert.equal(result.status, 0, result.stderr);
   assert.match(await readFile(switchFile(device, 'office'), 'utf8'), /^screen off\ninput off\n/);
+
+  // No link left in the key file at all, or no key file: `deny all` still
+  // reaches what is stored.
+  await run('home', 'allow', 'screen');
+  const empty = join(device.keys, 'empty');
+  await writeFile(empty, '');
+  result = await companionLink(device, ['deny', 'all'], empty);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(await readFile(switchFile(device, 'home'), 'utf8'), /^screen off\ninput off\n/);
+  await run('home', 'allow', 'screen');
+  result = await companionLink(device, ['deny', 'all'], join(device.keys, 'missing'));
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(await readFile(switchFile(device, 'home'), 'utf8'), /^screen off\ninput off\n/);
 
   // A link only in a comment does not exist.
   result = await run('old', 'allow', 'screen');

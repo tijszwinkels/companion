@@ -227,6 +227,13 @@ export const maximumConcurrentDesktopCalls = 4;
 const desktopResponseIdleMs = 90_000;
 
 /**
+ * The longest a linked-desktop call may take from its arrival to the end of
+ * its answer: the longest link request (50 seconds) and the transfer of a
+ * screenshot with plenty of room.
+ */
+const desktopResponseDeadlineMs = 120_000;
+
+/**
  * Local authenticated endpoint for Pi's session lifecycle tools. Each agent turn
  * receives a random bearer token that expires with the turn. The endpoint only
  * accepts Companion session IDs, never file paths, and never exposes transcripts
@@ -439,6 +446,10 @@ export class SessionToolService {
       lease.signal.addEventListener('abort', endWithTurn, { once: true });
       response.once('close', () => lease.signal.removeEventListener('abort', endWithTurn));
       response.setTimeout(desktopResponseIdleMs, () => response.destroy());
+      // And an absolute bound, so that a caller draining a large answer
+      // slowly cannot hold a slot for long either.
+      const deadline = setTimeout(() => response.destroy(), desktopResponseDeadlineMs);
+      response.once('close', () => clearTimeout(deadline));
       this.reply(response, await this.linkedDesktop(lease, command, callerGone.signal, response));
       return;
     }

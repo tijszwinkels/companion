@@ -82,7 +82,7 @@ import {
   type PreviousSession,
 } from './types.ts';
 import type { AgentDesktopReply } from '../linked-desktop/agent-service.ts';
-import { loadClaudeToolSettings } from './claude/parity/settings.ts';
+import { claudeToolsFileName, loadClaudeToolSettings } from './claude/parity/settings.ts';
 
 /** Serves one call of the agents' desktop tools through the linked desktop's link. */
 export type LinkedDesktopHost = (
@@ -413,6 +413,12 @@ export class AgentSessions implements InspectableModule {
       return false;
     }
     try {
+      // Only a small regular file is read: anything else (a pipe that
+      // would never end, a huge file) means no, before any read.
+      const file = await lstat(join(this.directory, claudeToolsFileName));
+      if (!file.isFile() || file.size > 64 * 1024) {
+        return false;
+      }
       const settings = await loadClaudeToolSettings(this.directory);
       return settings.desktop?.linkedDevice === true;
     } catch {

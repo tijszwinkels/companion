@@ -328,7 +328,13 @@ check_keyboard_not_taken() {
     exit "$other_window_status"
   fi
   if [[ $output != '0:' ]]; then
-    # Namespaces come from other programs: shown with plain characters only.
+    # Namespaces come from other programs: shown with plain characters only,
+    # and only to a server that may look at the screen (they say what is
+    # open on it).
+    if [[ -z $screen_allowed ]]; then
+      printf 'companion-link: %s: the keyboard is in a layer surface\n' "$not_done" >&2
+      exit "$other_window_status"
+    fi
     local names=${BASH_REMATCH[3]//[^A-Za-z0-9._,-]/?}
     printf 'companion-link: %s: the keyboard is in a layer surface (%s)\n' "$not_done" "${names:0:120}" >&2
     exit "$other_window_status"
@@ -639,6 +645,11 @@ check_switch() {
   if [[ $instance != "$HYPRLAND_INSTANCE_SIGNATURE" || $stored_key != "$link_key" ]]; then
     refuse_switched_off
   fi
+  # Whether this server may also look (refusals of acting requests say what
+  # is on the screen only then).
+  if [[ $screen == on ]]; then
+    screen_allowed=yes
+  fi
 
   if [[ $needed_switch == screen ]]; then
     if [[ $screen != on ]]; then
@@ -662,6 +673,7 @@ check_switch() {
 # that names no link is refused before the session is even looked up.
 link_name=''
 link_key=''
+screen_allowed=''
 if [[ -n $needed_switch ]]; then
   identify_link
 fi

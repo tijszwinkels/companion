@@ -277,6 +277,21 @@ test('key: a fixed list, mapped by the script to wtype arguments', async (contex
   }
   assert.deepEqual(await programCalls(device), []);
 
+  // A layer surface's name (what is open on the screen) is told only to a
+  // server that may look: with input on and the screen off, not.
+  await device.control({ exclusiveLayers: ['secret-launcher'] });
+  let refusedKey = await ask(device, 'key', `${window}\nReturn\n`);
+  assert.match(refusedKey.stderr, /\(secret-launcher\)/);
+  assert.equal((await device.switches('deny', 'screen')).status, 0);
+  refusedKey = await ask(device, 'key', `${window}\nReturn\n`);
+  assert.equal(refusedKey.status, otherWindow);
+  assert.equal(
+    refusedKey.stderr,
+    'companion-link: not pressed: the keyboard is in a layer surface\n',
+  );
+  await device.control({});
+  assert.equal((await device.switches('allow', 'screen')).status, 0);
+
   // Only into the window named.
   const result = await ask(device, 'key', '0x1234\nReturn\n');
   assert.equal(result.status, otherWindow);

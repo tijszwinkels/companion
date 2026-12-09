@@ -94,7 +94,9 @@ const switchesGuideline =
  * A refusal or failure the listener reported for one call. `code` is the
  * listener's (src/linked-desktop/agent-service.ts): `switched-off`,
  * `refused` and `invalid` mean nothing was done; `busy` likewise;
- * `not-connected` and `device-failed` may come after the action.
+ * `not-connected` (nothing acting was sent) and `limit` (the turn's limit
+ * of desktop actions) likewise; `unconfirmed` and `device-failed` may come
+ * after the action.
  */
 export class LinkedDesktopCallError extends Error {
   constructor(
@@ -107,7 +109,15 @@ export class LinkedDesktopCallError extends Error {
 
   /** Whether the listener or the device refused before doing anything. */
   get nothingDone(): boolean {
-    return ['switched-off', 'refused', 'invalid', 'busy', 'unsupported'].includes(this.code ?? '');
+    return [
+      'switched-off',
+      'refused',
+      'invalid',
+      'busy',
+      'unsupported',
+      'not-connected',
+      'limit',
+    ].includes(this.code ?? '');
   }
 }
 

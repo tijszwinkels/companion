@@ -355,9 +355,10 @@ device, and gives Claude Code agents desktop tools there when
 SSH connection the device holds to the server
 ([rule and failure cases](../src/desktop/README.md#linked-desktop),
 [device setup](../integrations/linked-desktop/README.md)). It is
-experimental: the device's side was tried on a real Hyprland 0.56 desktop
-through `ssh localhost`, the listener's link code only against a stand-in
-device; it cannot tell which surface holds the keyboard (see the guide's
+experimental: the device's screenshot and typing requests were tried on a
+real Hyprland 0.56 desktop through `ssh localhost`; the switches, the agents'
+requests and tools, the service template and the listener's link code only
+against a stand-in device; it cannot tell which surface holds the keyboard (see the guide's
 known limit), and it **does not check that the listening browser and
 the linked device are the same machine** (one link; speech from any paired
 browser types on the linked device). Binding the two is a later step.

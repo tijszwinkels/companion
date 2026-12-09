@@ -16,10 +16,12 @@ screen (looking) and input (acting, for a limited time) are off until you
 run `companion-link allow …` on the device. Several Companion servers can be
 linked to one device, each with its own name and its own switches.
 
-**Experimental.** The device's side (the entry script, its requests and the
-service file) has been tried on a real Hyprland 0.56 desktop through `ssh
-localhost`; the listener's own link code has run against a stand-in device
-only. It does **not** check that the browser you speak into and the linked
+**Experimental.** The device's side as it was before the switches (the
+entry script's screenshot and typing requests and the single service file)
+has been tried on a real Hyprland 0.56 desktop through `ssh localhost`. The
+switches, the `companion-link` command, the requests for agents (`clients`,
+`focus`, `click`, `key`), the service template and the listener's own link
+code have run against a stand-in device only. It does **not** check that the browser you speak into and the linked
 device are the same computer: there is one link, and speech from any paired
 browser takes its screenshot from, and types on, the linked device. Binding
 a browser to its device is a later step. It also cannot tell for certain
@@ -773,7 +775,7 @@ systemctl --user disable --now companion-link@office.service             # for e
 systemctl --user list-units --all --plain --no-legend 'companion-link@*'   # must show none running
 rm ~/.config/systemd/user/companion-link@.service ~/.local/bin/companion-link-entry \
   ~/.local/bin/companion-link ~/.local/bin/companion-link-pointer
-rm -rf "$XDG_RUNTIME_DIR/companion-link"
+rm -rf "$XDG_RUNTIME_DIR/companion-link/permissions"   # the switches only
 systemctl --user daemon-reload
 ```
 

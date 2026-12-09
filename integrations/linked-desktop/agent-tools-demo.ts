@@ -35,13 +35,7 @@ import {
 } from '../../src/agents/session-tools-service.ts';
 import { serveAgentDesktopRequest } from '../../src/linked-desktop/agent-service.ts';
 import { DesktopLink } from '../../src/linked-desktop/link.ts';
-import {
-  eventually,
-  linkedHost,
-  linkedRig,
-  linkName,
-  standInInstance,
-} from '../../test/linked-desktop-rig.ts';
+import { eventually, linkedHost, linkedRig, linkName } from '../../test/linked-desktop-rig.ts';
 
 /** The fixtures' clean-up hooks, run at the end in reverse order. */
 const cleanups: (() => Promise<unknown>)[] = [];
@@ -187,11 +181,13 @@ async function main(): Promise<void> {
   );
 
   say('Fifteen minutes later: the end time has passed.');
-  // The demo cannot wait 15 minutes: it moves the stored end time to one
-  // second ago, which is what the device's file holds once the time is up.
+  // The demo cannot wait 15 minutes: it changes only the stored end time
+  // (the file's input line) to one second ago, which is what the file
+  // holds once the time is up.
   const file = join(rig.runtime, 'companion-link', 'permissions', linkName);
   const past = Math.floor(Date.now() / 1000) - 1;
-  await writeFile(file, `screen on\ninput until ${past}\nhyprland ${standInInstance}\n`);
+  const stored = await readFile(file, 'utf8');
+  await writeFile(file, stored.replace(/^input until [0-9]+$/m, `input until ${past}`));
   detail(`companion-link status → ${(await rig.switches('status')).stdout.toString().trim()}`);
   await call('type_text_active_window', { text: 'too late', window_address: window });
   await call('list_windows', {});
