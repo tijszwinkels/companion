@@ -467,9 +467,9 @@ async function linkedFocus(
       throw Error(`Not focused: ${focusRefusal.message}`, { cause: focusRefusal });
     }
     // Any other failure before the focus request (a window that closed
-    // since the list, a failed connection to the listener): nothing was
-    // focused either. A cancelled call keeps its own reason.
-    if (!focusRequested && !signal.aborted && error instanceof Error) {
+    // since the list, a failed connection to the listener, a cancelled
+    // call): nothing was focused either; the reason follows.
+    if (!focusRequested && error instanceof Error) {
       throw Error(`Not focused: ${error.message}`, { cause: error });
     }
     throw error;

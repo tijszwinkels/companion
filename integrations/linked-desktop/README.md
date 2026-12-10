@@ -303,7 +303,8 @@ On the device:
 - A UTF-8 locale (`locale -a` lists `C.utf8`, `C.UTF-8` or another
   `….utf8`): wtype needs one for any text beyond ASCII. Without one, only
   ASCII text is typed and other text is refused with that reason.
-- `bash` 5.1 or later, coreutils (`head`, `timeout`, `sleep`, `env`,
+- `bash` 5.1 or later, coreutils 8.30 or later (`env -S` starts both
+  device scripts without inherited shell options; `head`, `timeout`, `sleep`,
   `mktemp`, `mv`), `setsid` and `flock` (util-linux), `awk`, `iconv` and
   `locale`.
 - For clicks: the [pointer helper](#installing-the-pointer-helper).

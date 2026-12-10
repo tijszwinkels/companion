@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/env -S -u SHELLOPTS -u BASHOPTS bash
 # companion-link: the switches of the linked desktop on this computer (the
 # device). See README.md beside this file, "The switches".
 #
@@ -47,10 +47,13 @@
 # Exit status: 0 done, 64 wrong arguments, 1 anything else (nothing was
 # changed then).
 
-# Shell options inherited through the environment (SHELLOPTS, BASHOPTS)
-# must not change how this script works: file name expansion on, no
-# noclobber, no errexit, and the expansion options it relies on.
-set +f +C +e
+# Shell options inherited through the environment must not change how this
+# script works. The first line starts bash without SHELLOPTS and BASHOPTS
+# (env -S, coreutils 8.30 or later), so none come in that way (noexec, for
+# one, would keep any line here from running); these lines make the
+# defaults this script relies on explicit: file name expansion on, no
+# noclobber, errexit, tracing or job control, plain glob options.
+set +f +C +e +x +v +m
 shopt -u failglob nullglob dotglob extglob nocaseglob nocasematch
 set -u
 umask 077
@@ -229,13 +232,14 @@ fi
 
 # ---------------------------------------------------------------------------
 # The runtime directory, as the entry script finds it: the session's
-# XDG_RUNTIME_DIR when it is a directory of this user, otherwise
-# /run/user/UID.
+# XDG_RUNTIME_DIR, or /run/user/UID when that is not set. It must be a
+# searchable directory of this user.
 
 runtime=${XDG_RUNTIME_DIR-}
-# As in the entry script: a runtime directory of this user that cannot be
-# searched is not replaced by another one (its switches would be missed).
-if [[ -z $runtime || ! -d $runtime || ! -O $runtime ]]; then
+# As in the entry script: only an absent XDG_RUNTIME_DIR is replaced by
+# /run/user/UID; one that is set but cannot be used stops the command (its
+# switches would otherwise be missed, and a deny would act elsewhere).
+if [[ -z $runtime ]]; then
   runtime=/run/user/$(id -u)
 fi
 # Searchable too, as the entry script requires: otherwise a missing switch

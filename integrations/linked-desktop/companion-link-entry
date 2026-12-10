@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/env -S -u SHELLOPTS -u BASHOPTS bash
 # companion-link-entry: the only program the Companion server's key may run
 # on this computer (the linked device). See README.md beside this file.
 #
@@ -81,10 +81,13 @@
 # (for example the patched one), set PATH in the forced command:
 #   command="PATH=$HOME/wtype:/usr/local/bin:/usr/bin exec $HOME/.local/bin/companion-link-entry"
 
-# Shell options inherited through the environment (SHELLOPTS, BASHOPTS)
-# must not change how this script works: file name expansion on, no
-# noclobber, no errexit, and the expansion options it relies on.
-set +f +C +e
+# Shell options inherited through the environment must not change how this
+# script works. The first line starts bash without SHELLOPTS and BASHOPTS
+# (env -S, coreutils 8.30 or later), so none come in that way (noexec, for
+# one, would keep any line here from running); these lines make the
+# defaults this script relies on explicit: file name expansion on, no
+# noclobber, errexit, tracing or job control, plain glob options.
+set +f +C +e +x +v +m
 shopt -u failglob nullglob dotglob extglob nocaseglob nocasematch
 set -u
 umask 077
@@ -475,9 +478,11 @@ fi
 
 unset WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS
 
-# A runtime directory of this user that cannot be searched is not replaced
-# by another one: its switches would be ignored, not refused (below).
-if [[ -z ${XDG_RUNTIME_DIR-} || ! -d ${XDG_RUNTIME_DIR-} || ! -O ${XDG_RUNTIME_DIR-} ]]; then
+# Only an absent XDG_RUNTIME_DIR is replaced by /run/user/UID. One that is
+# set but cannot be used (not this user's, not searchable, or behind a
+# directory that cannot be searched) is refused below: replacing it would
+# ignore its switches instead of refusing.
+if [[ -z ${XDG_RUNTIME_DIR-} ]]; then
   XDG_RUNTIME_DIR=/run/user/$(id -u)
 fi
 # Searchable too: otherwise a missing switch file would only mean that it

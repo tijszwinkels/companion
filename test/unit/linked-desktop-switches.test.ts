@@ -689,13 +689,52 @@ test('companion-link: several links, each with its own switches', async (context
   assert.equal(result.status, 0, result.stderr);
   assert.match(await readFile(switchFile(device, 'home'), 'utf8'), /^screen off\ninput off\n/);
 
-  // A runtime directory of this user that cannot be searched is not
-  // replaced by another one: the command stops, the entry script refuses.
+  // A runtime directory of this user that cannot be searched, or one behind
+  // a directory that cannot be searched, is not replaced by another one:
+  // the command stops, the entry script refuses.
   await chmod(device.runtime, 0o600);
   result = await run('status');
   assert.equal(result.status, 1);
   assert.match(result.stderr, /no runtime directory of this user/);
+  const entryRefusal = await ask(device, 'activewindow', '');
+  assert.equal(entryRefusal.status, 69);
   await chmod(device.runtime, 0o700);
+  await chmod(device.device, 0o600);
+  result = await run('status');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /no runtime directory of this user/);
+  await chmod(device.device, 0o700);
+
+  // Shell options from the environment cannot stop or change the command
+  // or the entry script: no execution (noexec), job control, tracing.
+  await run('home', 'allow', 'screen');
+  for (const options of ['noexec', 'monitor', 'xtrace']) {
+    const child = spawn(switchCommand, ['home', 'status'], {
+      env: {
+        PATH: '/usr/bin:/bin',
+        HOME: device.directory,
+        XDG_RUNTIME_DIR: device.runtime,
+        COMPANION_LINK_KEYS: keys,
+        HYPRLAND_INSTANCE_SIGNATURE: standInInstance,
+        SHELLOPTS: options,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const optioned = await collect(child, '').finished;
+    assert.equal(optioned.stdout.toString(), 'home: screen\n', options);
+    // No trace lines (the key file's invalid names are still reported).
+    assert.doesNotMatch(optioned.stderr, /^\+/m, options);
+  }
+  // The entry script under the same options: no trace of its values on the
+  // server's side, and a program's own status still passed on.
+  assert.equal((await device.switches('allow', 'screen')).status, 0);
+  await device.control({ fail: { hyprctl: 'failed on purpose' }, status: { hyprctl: 37 } });
+  for (const options of ['xtrace', 'monitor', 'noexec']) {
+    const answered = await ask(device, 'monitors', '', { SHELLOPTS: options });
+    assert.equal(answered.status, 37, options);
+    assert.doesNotMatch(answered.stderr, /^\+/m, options);
+  }
+  await device.control({});
 
   // A link only in a comment does not exist.
   result = await run('old', 'allow', 'screen');
