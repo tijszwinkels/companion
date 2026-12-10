@@ -360,6 +360,9 @@ typing, keys and clicks.
   land between dictated words typed into the same window (and the other way
   round), as with the local desktop tools and local dictation on one
   desktop. Do not dictate into the window an agent is working in.
+- **An `XDG_RUNTIME_DIR` that is set but empty is treated as unset**: both
+  device programs then use `/run/user/UID`, the usual place of the
+  switches (which still have to name this server's key and this login).
 - **"Not typed: the screen is switched off …"** is also shown when the
   device could not tell the switch (a damaged switch file); the listener's
   log has the device's exact reason.
