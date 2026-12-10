@@ -39,6 +39,7 @@
     "test:mobile": "tsx --test test/mobile/*.test.ts",
     "mobile:demo": "tsx integrations/mobile/demo.ts",
     "linked-desktop:demo": "tsx integrations/linked-desktop/demo.ts",
+    "linked-desktop:agent-demo": "tsx integrations/linked-desktop/agent-tools-demo.ts",
     "linked-desktop:measure": "tsx integrations/linked-desktop/measure.ts",
     "shell:build": "tsx integrations/shell/build.ts",
     "shell:demo": "tsx integrations/shell/demo.ts",

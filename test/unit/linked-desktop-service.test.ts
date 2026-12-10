@@ -14,7 +14,8 @@
 
 import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { promisify } from 'node:util';
@@ -35,7 +36,10 @@ import {
 import { freePort } from '../remote-fixture.ts';
 
 const run = promisify(execFile);
-const serviceFile = join(root, 'integrations/linked-desktop/companion-link.service');
+const serviceFile = join(root, 'integrations/linked-desktop/companion-link@.service');
+
+/** The instance (link name) the tests start: companion-link@test.service. */
+const instance = 'test';
 
 /** The service's ExecStart as an argument list (it uses no quoting). */
 async function execStart(): Promise<string[]> {
@@ -43,7 +47,12 @@ async function execStart(): Promise<string[]> {
   const joined = unit.replace(/\\\n\s*/g, ' ');
   const line = joined.split('\n').find((text) => text.startsWith('ExecStart='));
   assert.ok(line, 'the unit has an ExecStart line');
-  return line.slice('ExecStart='.length).trim().split(/\s+/);
+  // systemd puts the instance name where the unit says %i.
+  return line
+    .slice('ExecStart='.length)
+    .trim()
+    .split(/\s+/)
+    .map((argument) => argument.replaceAll('%i', instance));
 }
 
 /** "The server": a private sshd that accepts the device's key for the forward only. */
@@ -109,18 +118,18 @@ async function serverSshd(context: TestContext, rig: LinkedRig, forwardPort: num
   // The device's ~/.ssh/config: the guide's Host entry for the server.
   const hostPublic = (await readFile(hostKey + '.pub', 'utf8')).trim().split(' ');
   const knownHosts = join(directory, 'device_known_hosts');
-  await writeFile(knownHosts, `companion-server ${hostPublic[0]} ${hostPublic[1]}\n`);
+  await writeFile(knownHosts, `companion-server-test ${hostPublic[0]} ${hostPublic[1]}\n`);
   const deviceConfig = join(directory, 'device_ssh_config');
   await writeFile(
     deviceConfig,
     [
-      'Host companion-server',
+      'Host companion-server-test',
       '  HostName 127.0.0.1',
       `  Port ${port}`,
       `  User ${user}`,
       `  IdentityFile ${deviceKey}`,
       '  IdentitiesOnly yes',
-      '  HostKeyAlias companion-server',
+      '  HostKeyAlias companion-server-test',
       `  UserKnownHostsFile ${knownHosts}`,
       '  GlobalKnownHostsFile /dev/null',
       '',
@@ -170,7 +179,7 @@ async function startService(
   return { started, stop };
 }
 
-test('the service file is valid systemd', async () => {
+test('the service file is valid systemd', async (context) => {
   const unit = await readFile(serviceFile, 'utf8');
   assert.match(unit, /^PartOf=graphical-session\.target$/m);
   assert.match(unit, /^Requisite=graphical-session\.target$/m);
@@ -192,10 +201,15 @@ test('the service file is valid systemd', async () => {
   ]) {
     assert.ok(args.includes(option), option);
   }
-  assert.deepEqual(args.slice(-2), ['--', 'companion-server']);
+  assert.deepEqual(args.slice(-2), ['--', 'companion-server-test']);
 
+  // A template is verified as one of its instances.
+  const unitDirectory = await mkdtemp(join(tmpdir(), 'companion-unit-'));
+  context.after(() => rm(unitDirectory, { recursive: true, force: true }));
+  const instanceFile = join(unitDirectory, `companion-link@${instance}.service`);
+  await copyFile(serviceFile, instanceFile);
   try {
-    await run('systemd-analyze', ['--user', 'verify', serviceFile]);
+    await run('systemd-analyze', ['--user', 'verify', instanceFile]);
   } catch (error) {
     const code = (error as { code?: string }).code;
     if (code !== 'ENOENT') {
@@ -291,7 +305,7 @@ test("the device's key opens nothing on the server but the forward", async (cont
         '-o',
         'ExitOnForwardFailure=yes',
         ...args,
-        'companion-server',
+        'companion-server-test',
       ],
       { stdio: 'ignore' },
     );

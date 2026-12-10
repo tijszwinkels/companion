@@ -34,15 +34,40 @@ export class LinkUnavailableError extends Error {
   }
 }
 
+/**
+ * The entry script's exit status when the switch a request needs is off on
+ * the device, or cannot be told there (integrations/linked-desktop/README.md,
+ * "The switches"). The person at the device switches it on with the
+ * `companion-link` command; the server can neither change nor bypass it.
+ */
+export const switchedOffStatus = 77;
+
+/**
+ * Entry-script statuses that mean nothing was typed, pressed, clicked or
+ * focused: 64 (refused), 65 (another window in front, the keyboard taken,
+ * no pointer helper), 69 (no graphical session) and 77 (switched off).
+ */
+export const statusesBeforeAnyInput: ReadonlySet<number> = new Set([64, 65, 69, switchedOffStatus]);
+
+/** The reasons the listener shows for a switch that is off on the device. */
+export const screenSwitchedOff = 'the screen is switched off on the linked device';
+export const inputSwitchedOff = 'input is switched off on the linked device';
+
 export class LinkedDeviceError extends Error {
   /** The request the device refused or failed. */
   request?: string;
 
   /**
    * The entry script's exit status. 64 (refused), 65 (another window in
-   * front) and 69 (no graphical session) mean no keystroke was made.
+   * front), 69 (no graphical session) and 77 (switched off) mean no
+   * keystroke was made (`statusesBeforeAnyInput`).
    */
   status?: number;
+
+  /** Whether the device refused because a switch is off (or cannot be told). */
+  get switchedOff(): boolean {
+    return this.status === switchedOffStatus;
+  }
 
   constructor(message: string) {
     super(message);

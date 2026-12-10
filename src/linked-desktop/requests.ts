@@ -32,16 +32,37 @@
  * Output: a `LinkRequest`, or an Error naming the refused call.
  */
 
-/** The only words the SSH command line ever carries (besides `hold`, see link.ts). */
+/**
+ * The only words the SSH command line ever carries (besides `hold`, see
+ * link.ts). The first five serve the listener's own screenshot and typing
+ * (this file); the others only the agents' desktop tools
+ * (agent-requests.ts).
+ */
 export const linkRequestWords = [
   'activewindow',
   'monitors',
   'screenshot',
   'type',
   'key-return',
+  'clients',
+  'focus',
+  'click',
+  'key',
 ] as const;
 
 export type LinkRequestWord = (typeof linkRequestWords)[number];
+
+/**
+ * The requests that look at the device's screen: the device allows them
+ * only while its `screen` switch is on. All others but `hold` act and need
+ * its `input` switch (integrations/linked-desktop/README.md, "The switches").
+ */
+export const screenRequestWords: ReadonlySet<LinkRequestWord> = new Set([
+  'activewindow',
+  'monitors',
+  'screenshot',
+  'clients',
+]);
 
 /** The keep-alive request that holds the shared connection open (link.ts). */
 export const holdRequestWord = 'hold';

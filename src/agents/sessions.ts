@@ -1,4 +1,5 @@
-import { lstat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, type FileHandle } from 'node:fs/promises';
 import { ConversationUnavailableError } from './resume-error.ts';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -81,6 +82,17 @@ import {
   type SessionEvent,
   type PreviousSession,
 } from './types.ts';
+import type { AgentDesktopReply } from '../linked-desktop/agent-service.ts';
+import { claudeToolsFileName, parseClaudeToolSettings } from './claude/parity/settings.ts';
+
+/** The largest claude-tools.json the listener reads for the linked desktop. */
+const maximumSettingsBytes = 64 * 1024;
+
+/** Serves one call of the agents' desktop tools through the linked desktop's link. */
+export type LinkedDesktopHost = (
+  call: Record<string, unknown>,
+  signal: AbortSignal,
+) => Promise<AgentDesktopReply>;
 
 /**
  * The desktop runtime's side of the shared unread mark: which conversations
@@ -268,6 +280,8 @@ export class AgentSessions implements InspectableModule {
   private browserHost?: AgentBrowserHost;
   // ... and the native panel's pop-out conversation windows.
   private presentationHost?: AgentPresentationHost;
+  /** The linked desktop's handler for the agents' desktop tools, if any. */
+  private linkedDesktopHost?: LinkedDesktopHost;
   // ... and knows which conversations a connection shows on a visible page,
   // which decides whether a completed turn leaves the conversation unread.
   private viewers?: ConversationViewers;
@@ -371,7 +385,70 @@ export class AgentSessions implements InspectableModule {
       browserOpen: (request, signal) => this.browserOpenFromAgent(request, signal),
       presentationAvailable: () => this.presentationHost?.available() === true,
       present: (request, signal) => this.presentFromAgent(request, signal),
+      linkedDesktopAvailable: () => this.linkedDesktopHost !== undefined,
+      linkedDesktop: (call, signal) => {
+        if (!this.linkedDesktopHost) {
+          throw Error('This Companion has no linked desktop');
+        }
+        return this.linkedDesktopHost(call, signal);
+      },
     });
+  }
+
+  /**
+   * Install (or clear) the linked desktop's handler for the agents' desktop
+   * tools (`--headless --linked-desktop`). With one, every new turn's lease
+   * announces the `linked-desktop` capability.
+   */
+  setLinkedDesktopHost(host: LinkedDesktopHost | undefined): void {
+    this.linkedDesktopHost = host;
+  }
+
+  /**
+   * Whether a turn of this harness may use the linked desktop: only a
+   * Claude Code turn, only with a link, and only while the agent
+   * directory's claude-tools.json says `"desktop": { "linkedDevice": true }`
+   * (read for every turn, as the bridge reads it). Any other turn's lease
+   * neither announces nor accepts the `linked-desktop` method. An invalid
+   * file means no: the bridge then fails the turn visibly anyway.
+   */
+  private async linkedDesktopFor(harness: AgentHarness | undefined): Promise<boolean> {
+    if (this.linkedDesktopHost === undefined || harness !== 'claude-code') {
+      return false;
+    }
+    // One open, without following a symbolic link and without waiting (a
+    // pipe would never end), then checks on that open file, and a read of
+    // at most `maximumSettingsBytes` + 1: anything else means no. The file
+    // cannot be swapped between the check and the read.
+    let handle: FileHandle | undefined;
+    try {
+      const path = join(this.directory, claudeToolsFileName);
+      handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const file = await handle.stat();
+      if (!file.isFile() || file.size > maximumSettingsBytes) {
+        return false;
+      }
+      // Read to the end of the file (one read may return less), at most
+      // the bound plus one byte: more means the file grew, and no.
+      const buffer = Buffer.alloc(maximumSettingsBytes + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+        if (bytesRead === 0) {
+          break;
+        }
+        length += bytesRead;
+      }
+      if (length > maximumSettingsBytes) {
+        return false;
+      }
+      const settings = parseClaudeToolSettings(JSON.parse(buffer.toString('utf8', 0, length)));
+      return settings.desktop?.linkedDevice === true;
+    } catch {
+      return false;
+    } finally {
+      await handle?.close().catch(() => {});
+    }
   }
 
   /** Install (or clear) the UI connection that can hold composer drafts. */
@@ -1917,6 +1994,7 @@ export class AgentSessions implements InspectableModule {
           turnId,
           session.depth,
           session.controller.signal,
+          { linkedDesktop: await this.linkedDesktopFor(session.view.harness) },
         );
       } catch (error) {
         session.controller.signal.throwIfAborted();

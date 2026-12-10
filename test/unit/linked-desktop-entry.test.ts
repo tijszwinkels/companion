@@ -155,7 +155,7 @@ test('hold answers ready, needs no session and ends with its input', async (cont
   // runEntry ends the input at once: hold answers and ends.
   const result = await hold.finished;
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.toString(), 'companion-link ready\n');
+  assert.equal(result.stdout.toString(), 'companion-link ready with switches\n');
   assert.deepEqual(await device.calls(), []);
 });
 
@@ -785,6 +785,8 @@ test('session variables: from systemd, checked, or found by the socket', async (
   await socketAt(context, join(instance, '.socket.sock'));
   await writeFile(join(instance, 'hyprland.lock'), '42\nwayland-3\n');
   await socketAt(context, join(device.runtime, 'bus'));
+  // The switches belong to the login they were set in: set them in this one.
+  await device.switchesIn('abc123_1700000000_42', 'allow', 'screen');
   result = await activeWindow();
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(await lastEnvironment(), {
@@ -817,7 +819,7 @@ test('through a real sshd: the forced command, and nothing else, runs', async (c
 
   const ready = await rig.sshRequest('hold').finished;
   assert.equal(ready.status, 0, ready.stderr);
-  assert.equal(ready.stdout.toString(), 'companion-link ready\n');
+  assert.equal(ready.stdout.toString(), 'companion-link ready with switches\n');
 
   const active = await rig.sshRequest('activewindow', '', true).finished;
   assert.equal(active.status, 0, active.stderr);

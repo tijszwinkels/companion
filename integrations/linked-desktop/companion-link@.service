@@ -1,25 +1,36 @@
-# Companion linked desktop: the device's side of the link (README.md beside
+# Companion linked desktop: the device's side of one link (README.md beside
 # this file). A systemd user service on the device that holds one outgoing
-# SSH connection to the Companion server, with a reverse forward of this
-# computer's SSH port. The server reaches this computer only through that
+# SSH connection to one Companion server, with a reverse forward of this
+# computer's SSH port. That server reaches this computer only through that
 # forward, and only while this service runs.
 #
-# Before installing, replace the two placeholders:
-#   companion-server  a Host entry in this computer's ~/.ssh/config that names
-#                     the server, its user and this computer's key for it
+# A template: one instance per linked server, named after the link,
+# companion-link@NAME.service. NAME is the same short name as the
+# "companion-link:NAME" comment of that server's key line in
+# ~/.ssh/companion-link_authorized_keys (letters a-z, digits and "-").
+#
+# Before installing, check the two placeholders:
+#   companion-server-%i  a Host entry in this computer's ~/.ssh/config per
+#                     link, companion-server-NAME, that names the server,
+#                     its user and this computer's key for it
 #   22022             the loopback port on the server that leads back here;
 #                     the same number as the listener's Host entry and the
-#                     server's permitlisten
+#                     server's permitlisten. Each server has its own
+#                     loopback, so every link can use 22022; for a different
+#                     number per link, install a copy of this file per link
 #
-#   install -Dm644 companion-link.service ~/.config/systemd/user/companion-link.service
+#   install -Dm644 companion-link@.service ~/.config/systemd/user/companion-link@.service
 #   systemctl --user daemon-reload
-#   systemctl --user enable --now companion-link.service
+#   systemctl --user enable --now companion-link@NAME.service
 #
-# Stop it to cut all access at once:   systemctl --user stop companion-link.service
-# Keep it from starting at the next login: systemctl --user disable companion-link.service
+# Stop it to cut all access of that server at once:
+#   systemctl --user stop companion-link@NAME.service
+# Keep it from starting at the next login:
+#   systemctl --user disable companion-link@NAME.service
+# The switches (companion-link) decide what a running link may do.
 
 [Unit]
-Description=Companion linked desktop: connection to the Companion server
+Description=Companion linked desktop: connection to the Companion server %i
 # Only while the graphical session runs: it starts and stops with it, and
 # does not start at all without it (for example from an SSH login).
 PartOf=graphical-session.target
@@ -57,7 +68,7 @@ ExecStart=/usr/bin/ssh -f -N -T \
     -o ServerAliveInterval=5 \
     -o ServerAliveCountMax=3 \
     -R 127.0.0.1:22022:127.0.0.1:22 \
-    -- companion-server
+    -- companion-server-%i
 Restart=always
 RestartSec=10
 

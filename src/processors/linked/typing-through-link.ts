@@ -21,6 +21,12 @@
  * typed and that is known: the utterance is recorded as TYPING_WITHOUT_LINK,
  * skipped, exactly as when the link was down at the end of speech.
  *
+ * When the device refuses because a switch is off there (input, or the
+ * screen for the focus check; integrations/linked-desktop/README.md, "The
+ * switches"), nothing was typed and that is known too: skipped, recorded as
+ * TYPING_INPUT_SWITCHED_OFF or TYPING_SCREEN_SWITCHED_OFF, whose labels give
+ * the reason (switched-off-outcome.ts).
+ *
  * Input: a frame with the device's screenshot. Output: the outcomes of
  * `typeIntoCapturedWindow` (sent, skipped, interrupted or an error), or
  * skipped as above.
@@ -33,6 +39,7 @@ import {
   LinkedDeviceError,
   LinkUnavailableError,
   linkNotConnected,
+  statusesBeforeAnyInput,
 } from '../../linked-desktop/errors.ts';
 import type { Log, UserSensorFrame, UserSensorProcessor } from '../../core/frame.ts';
 import type { UserSensorRouter } from '../../core/router.ts';
@@ -40,9 +47,7 @@ import type { DesktopLink } from '../../linked-desktop/link.ts';
 import { typeIntoCapturedWindow } from '../../system/text-input.ts';
 import type { EnterTextToApplication } from '../enter-text-to-application.ts';
 import type { SendTextToApplication } from '../send-text-to-application.ts';
-
-/** Entry-script statuses that come before any keystroke (errors.ts). */
-const beforeAnyKeystroke = new Set([64, 65, 69]);
+import { switchedOffRefusal } from './switched-off-outcome.ts';
 
 export class TypingThroughLink implements UserSensorProcessor {
   readonly id: string;
@@ -81,6 +86,9 @@ export class TypingThroughLink implements UserSensorProcessor {
     // a link that is down means nothing was typed, even after typeText has
     // marked the delivery as started.
     let keyboardRequestSent = false;
+    // Whether a keyboard request was carried out (the text was typed): a
+    // later refusal then no longer means that nothing was typed.
+    let keyboardRequestDone = false;
     const linkRun = this.link.runFor(frame.screenshot.window.address);
     const run = async (
       file: string,
@@ -97,6 +105,7 @@ export class TypingThroughLink implements UserSensorProcessor {
         const answer = await linkRun(file, args, callSignal, maxBuffer);
         if (isKeyboard) {
           keyboardRequestSent = true;
+          keyboardRequestDone = true;
         }
         if (isReturn) {
           returnUnanswered = false;
@@ -111,7 +120,7 @@ export class TypingThroughLink implements UserSensorProcessor {
         const answered =
           error instanceof LinkedDeviceError &&
           error.status !== undefined &&
-          beforeAnyKeystroke.has(error.status);
+          statusesBeforeAnyInput.has(error.status);
         const neverSent = error instanceof LinkUnavailableError && error.request === undefined;
         if (isReturn && (answered || neverSent)) {
           returnUnanswered = false;
@@ -133,6 +142,18 @@ export class TypingThroughLink implements UserSensorProcessor {
         pressEnter: this.pressEnter,
       });
     } catch (error) {
+      // A switch is off on the device: refused there before anything was
+      // typed. Skipped, with the switch named in Activity and the log.
+      const refusal = switchedOffRefusal(error);
+      if (refusal !== undefined && !keyboardRequestDone && !signal.aborted) {
+        // The label says which switch; the log keeps the device's own words
+        // (for example why it cannot tell).
+        this.log('skipped', `Not typed: ${refusal.reason} (${refusal.detail})`, frame.id);
+        this.activity.intentRecognized?.(frame.id, refusal.intent);
+        this.activity.outcome?.(frame.id, 'skipped');
+        return;
+      }
+
       // Before any keyboard request (typeText's first focus check): nothing
       // was typed, and the link is down. Not an error: refused, with the
       // reason, as for a frame without a screenshot (TypingWithoutLink).

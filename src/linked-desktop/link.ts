@@ -53,7 +53,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { LinkedDeviceError, LinkUnavailableError, linkNotConnected } from './errors.ts';
-import { linkRequestFor } from './requests.ts';
+import { linkRequestFor, type LinkRequest } from './requests.ts';
 import {
   checkHostAlias,
   checkResolvedConfiguration,
@@ -65,8 +65,16 @@ import {
   resolveArguments,
 } from './ssh-arguments.ts';
 
-/** What the device's `hold` request prints once the connection is usable. */
-export const readyLine = 'companion-link ready';
+/**
+ * What the device's `hold` request prints once the connection is usable.
+ * "with switches": the entry script enforces the device's switches
+ * (integrations/linked-desktop/README.md, "The switches"). An entry script
+ * of an earlier version prints only `olderReadyLine` and enforces none: the
+ * listener refuses to use it (the link stays not connected, with the reason
+ * in the log), so nothing reaches a device whose person cannot decide.
+ */
+export const readyLine = 'companion-link ready with switches';
+const olderReadyLine = 'companion-link ready';
 
 /** The exit status with which `ssh` itself reports a failed connection. */
 const sshFailureStatus = 255;
@@ -498,10 +506,16 @@ export class DesktopLink extends EventEmitter {
           return;
         }
         output += text;
-        if (output.split('\n').includes(readyLine)) {
+        // Only whole lines: the last part may still be arriving.
+        const lines = output.split('\n').slice(0, -1);
+        if (lines.includes(readyLine)) {
           ready = true;
           clearTimeout(readyTimer);
           this.setState('connected', '');
+        } else if (lines.includes(olderReadyLine)) {
+          errors +=
+            " the device's entry script is older and does not enforce the switches: install the new companion-link-entry and companion-link there";
+          child.kill('SIGKILL');
         } else if (output.length > 1000) {
           // Not the entry script: an unexpected program answers.
           errors += ' unexpected answer from the device';
@@ -555,7 +569,7 @@ export class DesktopLink extends EventEmitter {
     });
   }
 
-  /** One request through the shared connection; see `run`. */
+  /** One program call through the shared connection; see `run`. */
   private async request(
     file: string,
     args: string[],
@@ -565,6 +579,21 @@ export class DesktopLink extends EventEmitter {
   ): Promise<Buffer> {
     // Refused calls never reach the link (requests.ts).
     const request = linkRequestFor(file, args, window);
+    return this.carry(request, signal, maxBuffer, file);
+  }
+
+  /**
+   * One request that was already built and checked (requests.ts or
+   * agent-requests.ts) through the shared connection: the agents' desktop
+   * tools use it. Same contract as `run`. `label` names the request in
+   * error messages.
+   */
+  async carry(
+    request: LinkRequest,
+    signal: AbortSignal,
+    maxBuffer: number,
+    label: string,
+  ): Promise<Buffer> {
     signal.throwIfAborted();
 
     if (!this.connected) {
@@ -661,11 +690,16 @@ export class DesktopLink extends EventEmitter {
     if (signal.aborted) {
       throw signal.reason;
     }
-    const failure = this.failureOf(outcome, limit, request.timeLimitMs, tooLong, errors, file);
+    const failure = this.failureOf(outcome, limit, request.timeLimitMs, tooLong, errors, label);
     if (failure !== undefined) {
       // Which request failed: for `key-return` the keystroke may have been
       // made even though its answer was lost (TypingThroughLink says so).
-      failure.request = request.word;
+      // Not when ssh could not even be started (`outcome.failure`): then
+      // nothing left this machine, and the request stays unnamed, as for a
+      // link that was not connected.
+      if (outcome.failure === undefined) {
+        failure.request = request.word;
+      }
 
       // The shared connection could not carry the request (its socket gone,
       // or the link dropped): retire it, so the link reconnects instead of

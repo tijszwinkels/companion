@@ -44,6 +44,12 @@ export interface SensorFrame {
   /** Sidebar state captured with the screenshot, before transcription/inference. */
   interaction?: InteractionContext;
   /**
+   * Why a frame has no screenshot although a screen sensor exists (a linked
+   * desktop, see ScreenUnavailableError); absent otherwise, and always
+   * absent with a desktop or without one.
+   */
+  screenUnavailable?: 'not-connected' | 'screen-switched-off';
+  /**
    * Capture-storage admission of the observation. Pipeline frames always
    * carry one; an explicit history action has none, and agent sessions then
    * decide when the conversation starts. Never makes anything saveable alone.
@@ -166,6 +172,14 @@ export interface ScreenlessProcessor extends UserSensorProcessor {
    * always.
    */
   readonly sharesPrefixesWithoutScreenshot?: true;
+  /**
+   * Set only by a processor that exists to name an outcome in Activity (its
+   * label), with no prefix and no instruction, so the router never chooses
+   * it: the linked desktop's "Not typed: … switched off on the linked
+   * device" (src/processors/linked/switched-off-outcome.ts). Without it a
+   * processor needs an instruction or a prefix, as always.
+   */
+  readonly namesAnOutcomeOnly?: true;
   // Function properties, not methods: strict parameter checks then reject an
   // implementation that accepts only frames with a screenshot.
   process: (frame: SensorFrame, signal: AbortSignal, route?: IntentMode) => Promise<void>;

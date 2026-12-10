@@ -21,6 +21,7 @@ export const maxAgentDepth = 3;
 export const maxLifecycleActionsPerTurn = 6;
 
 import { sessionToolCapabilities, type SessionToolCapability } from './session-tools.ts';
+import type { AgentDesktopReply } from '../linked-desktop/agent-service.ts';
 import type {
   AgentPresentOutcome,
   AgentPresentRequest,
@@ -152,6 +153,18 @@ export interface SessionToolHost {
   presentationAvailable?(): boolean;
   /** Show the calling conversation in its own window, or return it to the sidebar. */
   present?(request: AgentPresentRequest, signal: AbortSignal): Promise<AgentPresentOutcome>;
+  /**
+   * Whether this listener has a linked desktop (`--headless --linked-desktop`).
+   * Read once per lease, so the `linked-desktop` capability is announced for a
+   * whole turn or not at all. Absent: never.
+   */
+  linkedDesktopAvailable?(): boolean;
+  /**
+   * One call of the agents' desktop tools, carried through the link to the
+   * device (src/linked-desktop/agent-service.ts). `signal` ends when the
+   * turn ends or the caller goes away.
+   */
+  linkedDesktop?(call: Record<string, unknown>, signal: AbortSignal): Promise<AgentDesktopReply>;
 }
 
 export interface ToolReply {
@@ -182,8 +195,43 @@ interface Lease {
   delivered: Set<string>;
   /** Replies by Pi tool-call ID, so a repeated call is answered only once. */
   receipts: Map<string, Promise<ToolReply>>;
+  /** Whether this turn may use the linked desktop (method `linked-desktop`). */
+  linkedDesktop: boolean;
+  /**
+   * Replies to the linked desktop's acting calls by their call identity (the
+   * tool-use ID and the request), so that a repeated delivery of the same
+   * call does not type, press or click twice. Kept for the whole turn; when
+   * full, further acting calls are refused (`maximumDesktopReceiptsPerTurn`).
+   */
+  desktopReceipts: Map<string, Promise<ToolReply>>;
   release(): void;
 }
+
+/**
+ * Acting linked-desktop calls one turn may make (see `desktopReceipts`):
+ * far more than a desktop task needs, and a bound on what the turn keeps.
+ */
+export const maximumDesktopReceiptsPerTurn = 1000;
+
+/**
+ * Linked-desktop calls carried at once, for all turns together: each is an
+ * ssh process and up to a few MiB of answer. More get a "busy" refusal.
+ */
+export const maximumConcurrentDesktopCalls = 4;
+
+/**
+ * How long a linked-desktop connection may stay silent (no byte written or
+ * read) before it is destroyed: longer than the longest link request
+ * (typing 4000 characters: 50 seconds), so only a stalled caller is cut.
+ */
+const desktopResponseIdleMs = 90_000;
+
+/**
+ * The longest a linked-desktop call may take from its arrival to the end of
+ * its answer: the longest link request (50 seconds) and the transfer of a
+ * screenshot with plenty of room.
+ */
+const desktopResponseDeadlineMs = 120_000;
 
 /**
  * Local authenticated endpoint for Pi's session lifecycle tools. Each agent turn
@@ -197,6 +245,8 @@ export class SessionToolService {
   private starting?: Promise<string>;
   private origin = '';
   private closed = false;
+  /** Linked-desktop calls being carried now (`maximumConcurrentDesktopCalls`). */
+  private desktopCallsRunning = 0;
 
   constructor(private readonly host: SessionToolHost) {}
 
@@ -206,6 +256,12 @@ export class SessionToolService {
     turnId: string,
     depth: number,
     signal: AbortSignal,
+    /**
+     * `linkedDesktop`: this turn may use the linked desktop (a Claude Code
+     * turn with the desktop tools switched on for it, see
+     * AgentSessions.linkedDesktopFor). Default: no.
+     */
+    options: { linkedDesktop?: boolean } = {},
   ): Promise<{
     endpoint: string;
     token: string;
@@ -235,6 +291,8 @@ export class SessionToolService {
       actions: 0,
       delivered: new Set(),
       receipts: new Map(),
+      linkedDesktop: options.linkedDesktop === true,
+      desktopReceipts: new Map(),
       release,
     });
     signal.addEventListener('abort', release, { once: true });
@@ -247,6 +305,13 @@ export class SessionToolService {
         }
         if (capability === 'session-present') {
           return this.host.present !== undefined && this.host.presentationAvailable?.() === true;
+        }
+        if (capability === 'linked-desktop') {
+          return (
+            options.linkedDesktop === true &&
+            this.host.linkedDesktop !== undefined &&
+            this.host.linkedDesktopAvailable?.() === true
+          );
         }
         return true;
       }),
@@ -368,7 +433,130 @@ export class SessionToolService {
     // Authority is checked again after the body arrives: the turn may have
     // ended while an authenticated request was still being received.
     this.assertLive(lease);
+
+    // The linked desktop's calls are bounded by the caller too: when the
+    // bridge gives up, the request on the device is stopped. The response
+    // (up to a few MiB of screenshot) is bounded as well: destroyed when the
+    // turn ends or when the connection stalls for `desktopResponseIdleMs`,
+    // so a caller that stops reading holds nothing for long.
+    if (command.method === 'linked-desktop') {
+      const callerGone = new AbortController();
+      response.once('close', () => callerGone.abort());
+      const endWithTurn = () => response.destroy();
+      lease.signal.addEventListener('abort', endWithTurn, { once: true });
+      response.once('close', () => lease.signal.removeEventListener('abort', endWithTurn));
+      response.setTimeout(desktopResponseIdleMs, () => response.destroy());
+      // And an absolute bound, so that a caller draining a large answer
+      // slowly cannot hold a slot for long either.
+      const deadline = setTimeout(() => response.destroy(), desktopResponseDeadlineMs);
+      response.once('close', () => clearTimeout(deadline));
+      this.reply(response, await this.linkedDesktop(lease, command, callerGone.signal, response));
+      return;
+    }
     this.reply(response, await this.dispatch(lease, command));
+  }
+
+  /**
+   * One call of the agents' desktop tools on a linked desktop. Only for a
+   * turn whose lease allows it (capability `linked-desktop`). Not counted
+   * against the turn's session actions or receipts: a desktop task takes
+   * many calls, and each has its own checks on the listener and the device.
+   * Acting calls are answered once per call identity (`desktopReceipts`);
+   * at most `maximumConcurrentDesktopCalls` run at once.
+   */
+  private async linkedDesktop(
+    lease: Lease,
+    command: Record<string, unknown>,
+    callerGone: AbortSignal,
+    response: ServerResponse,
+  ): Promise<ToolReply> {
+    const host = this.host;
+    if (!lease.linkedDesktop || !host.linkedDesktop || host.linkedDesktopAvailable?.() !== true) {
+      throw new SessionToolError(
+        'unsupported',
+        'The linked desktop is not available to this conversation',
+        403,
+      );
+    }
+
+    // An acting call needs its call identity (the tool-use ID): a repeated
+    // delivery gets the first call's reply instead of acting twice.
+    const requestId = command.requestId;
+    const acting =
+      typeof command.request === 'string' &&
+      !['activewindow', 'monitors', 'clients', 'screenshot'].includes(command.request);
+    let receiptKey: string | undefined;
+    if (acting) {
+      if (typeof requestId !== 'string' || requestId.length === 0 || requestId.length > 200) {
+        throw new SessionToolError('invalid', 'Missing tool call identity', 400);
+      }
+      receiptKey = `${command.request}:${requestId}`;
+      const previous = lease.desktopReceipts.get(receiptKey);
+      if (previous) {
+        return previous;
+      }
+      if (lease.desktopReceipts.size >= maximumDesktopReceiptsPerTurn) {
+        throw new SessionToolError(
+          'limit',
+          `At most ${maximumDesktopReceiptsPerTurn} desktop actions per turn; nothing was done`,
+          429,
+        );
+      }
+    }
+
+    if (this.desktopCallsRunning >= maximumConcurrentDesktopCalls) {
+      return {
+        status: 429,
+        body: {
+          error:
+            'The linked desktop is busy with other requests; nothing was done. Run desktop actions one after another.',
+          code: 'busy',
+        },
+      };
+    }
+
+    // The slot is held until the answer has left (or the connection is
+    // gone), not only until the device answered. A caller already gone gets
+    // nothing started (its 'close' has passed).
+    if (callerGone.aborted) {
+      throw new SessionToolError('expired', 'The caller went away; nothing was done', 409);
+    }
+    const signal = AbortSignal.any([lease.signal, callerGone]);
+    this.desktopCallsRunning += 1;
+    response.once('close', () => {
+      this.desktopCallsRunning -= 1;
+    });
+    const reply = host
+      .linkedDesktop(command, signal)
+      .then((answer): ToolReply => {
+        if (answer.ok) {
+          return { status: 200, body: { answer: answer.answer } };
+        }
+        return { status: answer.httpStatus, body: { error: answer.message, code: answer.code } };
+      })
+      .catch((error: unknown): ToolReply => {
+        // An acting call ended by the turn's end or the caller going away
+        // may already have typed, pressed or clicked: never "not performed".
+        if (acting && signal.aborted) {
+          return {
+            status: 409,
+            body: {
+              code: 'unconfirmed',
+              error:
+                'The desktop action was cancelled while it ran; it may or may not have happened. Take a fresh screenshot before anything else.',
+            },
+          };
+        }
+        throw error;
+      });
+
+    if (receiptKey !== undefined) {
+      lease.desktopReceipts.set(
+        receiptKey,
+        reply.catch((error) => this.failure(error)),
+      );
+    }
+    return reply;
   }
 
   /** Refuse work for a lease that was released or whose turn was cancelled. */

@@ -58,6 +58,18 @@ export const linkedHost = 'companion-device-test';
 /** The entry script as the repository ships it. */
 export const entryScript = join(root, 'integrations/linked-desktop/companion-link-entry');
 
+/** The switch command as the repository ships it. */
+export const switchCommand = join(root, 'integrations/linked-desktop/companion-link');
+
+/** The stand-in device's Hyprland instance (its session variables). */
+export const standInInstance = 'stand-in-signature';
+
+/**
+ * The link name of the rig's server key on the stand-in device: its key
+ * line ends with the comment "companion-link:test".
+ */
+export const linkName = 'test';
+
 /** The stand-in programs; the entry script finds them first on its PATH. */
 const standInPrograms = ['hyprctl', 'grim', 'wtype', 'systemctl'];
 
@@ -84,6 +96,15 @@ export async function standInDevice(
      * Node for every request would hide the link's own cost.
      */
     shellSessionLookup?: boolean;
+    /**
+     * Switch on both switches of the link (screen, and input until logout)
+     * through the real `companion-link` command, as the person at the
+     * device would. Default true: the tests written before the switches
+     * existed run with everything allowed. False: nothing is switched on.
+     */
+    switchesOn?: boolean;
+    /** Install the stand-in pointer helper beside the entry script (default true). */
+    pointerHelper?: boolean;
   } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'companion-linked-'));
@@ -123,8 +144,79 @@ export async function standInDevice(
   await chmod(entry, 0o755);
   assert.deepEqual(await readFile(entry), await readFile(entryScript));
 
+  // The pointer helper beside it, as the guide installs it.
+  if (options.pointerHelper !== false) {
+    await writeFile(
+      join(directory, 'companion-link-pointer'),
+      '#!/bin/sh\n' +
+        `exec '${process.execPath}' '${standIn}' '${device}' companion-link-pointer "$@"\n`,
+      { mode: 0o755 },
+    );
+  }
+
   /** The device's PATH: the stand-ins first, then the system's tools. */
   const path = `${programs}:/usr/bin:/bin`;
+
+  // The server's key and the device's key file. The key line ends with the
+  // link's name; linkedRig rewrites the line with the guide's options.
+  const keys = join(directory, 'keys');
+  await mkdir(keys, { mode: 0o700 });
+  const clientKey = join(keys, 'client');
+  await run('ssh-keygen', [
+    '-q',
+    '-t',
+    'ed25519',
+    '-N',
+    '',
+    '-C',
+    `companion-link:${linkName}`,
+    '-f',
+    clientKey,
+  ]);
+  const clientPublic = (await readFile(clientKey + '.pub', 'utf8')).trim();
+  const authorizedKeys = join(keys, 'authorized_keys');
+  await writeFile(authorizedKeys, `restrict ${clientPublic}\n`, { mode: 0o600 });
+
+  // What sshd writes for the entry script with ExposeAuthInfo: the key used.
+  const userAuth = join(keys, 'user-auth');
+  const [keyType, keyBlob] = clientPublic.split(' ');
+  await writeFile(userAuth, `publickey ${keyType} ${keyBlob}\n`, { mode: 0o600 });
+
+  /** The environment both device programs read their key file from. */
+  const linkEnvironment = { COMPANION_LINK_KEYS: authorizedKeys, XDG_RUNTIME_DIR: runtime };
+
+  /**
+   * Run the real `companion-link` command on the stand-in device, as in its
+   * desktop session (the stand-in Hyprland instance). Resolves with its
+   * status and output.
+   */
+  function switches(...args: string[]) {
+    return switchesIn(standInInstance, ...args);
+  }
+
+  /** `switches` as in the desktop session of another Hyprland instance. */
+  function switchesIn(instance: string, ...args: string[]) {
+    const child = spawn(switchCommand, args, {
+      env: {
+        PATH: '/usr/bin:/bin',
+        HOME: directory,
+        HYPRLAND_INSTANCE_SIGNATURE: instance,
+        ...linkEnvironment,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return collect(child, '', {}).finished;
+  }
+
+  if (options.switchesOn !== false) {
+    for (const args of [
+      ['allow', 'screen'],
+      ['allow', 'input', 'session'],
+    ]) {
+      const result = await switches(...args);
+      assert.equal(result.status, 0, result.stderr);
+    }
+  }
 
   async function calls(): Promise<StandInCall[]> {
     let text = '';
@@ -173,7 +265,8 @@ export async function standInDevice(
     const env: NodeJS.ProcessEnv = {
       PATH: path,
       HOME: directory,
-      XDG_RUNTIME_DIR: runtime,
+      SSH_USER_AUTH: userAuth,
+      ...linkEnvironment,
       ...environment,
     };
     if (request !== undefined) {
@@ -190,6 +283,13 @@ export async function standInDevice(
     runtime,
     entry,
     path,
+    keys,
+    clientKey,
+    clientPublic,
+    authorizedKeys,
+    userAuth,
+    switches,
+    switchesIn,
     calls,
     typed,
     control,
@@ -444,34 +544,32 @@ export async function deviceMatchBlock(
  */
 export async function linkedRig(
   context: Context,
-  options: { startCut?: boolean; shellSessionLookup?: boolean } = {},
+  options: {
+    startCut?: boolean;
+    shellSessionLookup?: boolean;
+    switchesOn?: boolean;
+    pointerHelper?: boolean;
+  } = {},
 ) {
-  const device = await standInDevice(context, { shellSessionLookup: options.shellSessionLookup });
-  const keys = join(device.directory, 'keys');
-  await mkdir(keys, { mode: 0o700 });
+  const device = await standInDevice(context, {
+    shellSessionLookup: options.shellSessionLookup,
+    switchesOn: options.switchesOn,
+    pointerHelper: options.pointerHelper,
+  });
+  const { keys, clientKey, clientPublic, authorizedKeys } = device;
 
-  // A host key for the device's sshd and a client key for the server.
+  // A host key for the device's sshd (the server's client key is the
+  // stand-in device's own, see standInDevice).
   const hostKey = join(keys, 'host');
-  const clientKey = join(keys, 'client');
   await run('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'device-host', '-f', hostKey]);
-  await run('ssh-keygen', [
-    '-q',
-    '-t',
-    'ed25519',
-    '-N',
-    '',
-    '-C',
-    'companion-server',
-    '-f',
-    clientKey,
-  ]);
-  const clientPublic = (await readFile(clientKey + '.pub', 'utf8')).trim();
   const hostPublic = (await readFile(hostKey + '.pub', 'utf8')).trim().split(' ');
 
-  // The device's authorized_keys line, as the guide writes it; PATH and the
-  // runtime directory point at the stand-in device.
-  const forced = `PATH=${device.path} XDG_RUNTIME_DIR=${device.runtime} ` + `exec ${device.entry}`;
-  const authorizedKeys = join(keys, 'authorized_keys');
+  // The device's authorized_keys line, as the guide writes it, ending with
+  // the link's name; PATH, the runtime directory and the key file point at
+  // the stand-in device.
+  const forced =
+    `PATH=${device.path} XDG_RUNTIME_DIR=${device.runtime} ` +
+    `COMPANION_LINK_KEYS=${authorizedKeys} exec ${device.entry}`;
   await writeFile(
     authorizedKeys,
     `restrict,from="127.0.0.1,::1",command="${forced}" ${clientPublic}\n`,
@@ -564,10 +662,8 @@ export async function linkedRig(
     ssh,
     sshConfig,
     serverPrograms,
-    clientKey,
     knownHosts,
     sshdPort,
-    keys,
     sshRequest,
     sshdLog: () => sshdLog,
   };

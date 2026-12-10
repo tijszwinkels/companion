@@ -9,6 +9,11 @@
  * frame goes on without a screenshot exactly as without a desktop. The
  * reason ("the linked device is not connected …") goes to the log.
  *
+ * The same when the device refuses because its screen switch is off (or
+ * cannot be told there; integrations/linked-desktop/README.md, "The
+ * switches"): no screenshot, and the log says "the screen is switched off
+ * on the linked device" with the device's own words.
+ *
  * Everything else fails as it does on a local desktop: the device answered
  * but had no visible window, focus changed during the capture, the image
  * was invalid, or the device refused the request. The caller's own
@@ -16,7 +21,12 @@
  */
 
 import type { Screenshot } from '../../core/frame.ts';
-import { LinkUnavailableError, linkNotConnected } from '../../linked-desktop/errors.ts';
+import {
+  LinkedDeviceError,
+  LinkUnavailableError,
+  linkNotConnected,
+  screenSwitchedOff,
+} from '../../linked-desktop/errors.ts';
 import type { DesktopLink } from '../../linked-desktop/link.ts';
 import { captureActiveWindow } from './capture.ts';
 import { ScreenUnavailableError, type ScreenSensor } from './sensor.ts';
@@ -49,6 +59,13 @@ export class LinkedScreenSensor implements ScreenSensor {
 
       if (error instanceof LinkUnavailableError) {
         throw new ScreenUnavailableError(error.message);
+      }
+
+      if (error instanceof LinkedDeviceError && error.switchedOff) {
+        throw new ScreenUnavailableError(
+          `${screenSwitchedOff} (${error.message})`,
+          'screen-switched-off',
+        );
       }
 
       // capture.ts bounds the whole capture by five seconds. Reaching that

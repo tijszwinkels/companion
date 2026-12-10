@@ -46,7 +46,13 @@ export type PipelineDependencies = {
 type CaptureResult = (
   | { screenshot: Screenshot; error?: never; noScreen?: never }
   | { error: unknown; screenshot?: never; noScreen?: never }
-  | { noScreen: true; screenshot?: never; error?: never }
+  | {
+      noScreen: true;
+      /** Why, when a screen sensor said so (ScreenUnavailableError.kind). */
+      reason?: 'not-connected' | 'screen-switched-off';
+      screenshot?: never;
+      error?: never;
+    }
 ) & { application?: Screenshot['window'] };
 
 /** Spoken or typed input plus the already-running capture for a future frame. */
@@ -443,7 +449,7 @@ export class SensorPipeline implements InspectableModule {
             // capture still fails the frame below.
             if (error instanceof ScreenUnavailableError) {
               this.log('screen', `No screenshot: ${error.message}`, id);
-              return { noScreen: true };
+              return { noScreen: true, reason: error.kind };
             }
             return { error, application };
           },
@@ -908,7 +914,8 @@ export class SensorPipeline implements InspectableModule {
             storage: job.storage,
           };
         } else {
-          // Without a desktop: the utterance alone, no screenshot.
+          // Without a desktop: the utterance alone, no screenshot. A linked
+          // desktop's frame also says why it has none.
           this.log('frame', 'Utterance without a screen', job.id);
           frame = {
             id: job.id,
@@ -917,6 +924,9 @@ export class SensorPipeline implements InspectableModule {
             interaction: job.interaction,
             storage: job.storage,
           };
+          if (capture.noScreen && capture.reason !== undefined) {
+            frame.screenUnavailable = capture.reason;
+          }
         }
         await this.dependencies.router.route(frame, job.routeSignal, job.attempt);
 

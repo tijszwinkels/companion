@@ -25,15 +25,38 @@
 //   lua          false: `hyprctl repl` answers as without the Lua config
 //   lockedReply  the exact text `hyprctl -j locked` prints (overrides locked)
 //   layersReply  the exact text `hyprctl repl …` prints (overrides the above)
+//   clients      the windows `hyprctl -j clients` reports (default: the
+//                active window only)
+//   dispatchReply  what `hyprctl dispatch …` prints (default "ok")
+//   pointerOffset  [dx, dy] added where a cursor move lands (a pointer that
+//                does not end up where it was sent)
+//   largePngAboveScale  grim adds 5 MiB to the PNG when its scale is above
+//                this (a detailed window whose image is too large)
+//
+// `hyprctl dispatch` understands the two Lua forms the entry script sends:
+// `hl.dsp.focus({ window = "address:0x…" })` makes that window of `clients`
+// the active one (DEVICE_DIRECTORY/focused.json), and
+// `hl.dsp.cursor.move({ x = X, y = Y })` moves the pointer
+// (DEVICE_DIRECTORY/pointer.json, read by `hyprctl -j cursorpos`).
+// `companion-link-pointer --check` answers ok; `--left` appends
+// "click X,Y\n" (the pointer's position) to DEVICE_DIRECTORY/clicks.txt.
 //
 // Like the real wtype, the stand-in fails to read text beyond ASCII under a
 // locale that is not UTF-8 ("Failed to deencode input argv", status 1).
 //
 // wtype "types" by appending each character to DEVICE_DIRECTORY/typed.txt as
 // it goes, so a test can see how much was typed before it was stopped;
-// `wtype -k Return` appends "⏎".
+// `wtype -k Return` appends "⏎"; any other `wtype -M/-k/-m` call appends
+// its arguments in brackets, for example "[-M ctrl -k l -m ctrl]".
 
-import { appendFileSync, existsSync, fstatSync, readFileSync, statSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  fstatSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 
@@ -77,6 +100,44 @@ const defaultWindow = {
   title: 'Stand-in window',
   pid: 4242,
 };
+
+/** A small JSON state file of the stand-in desktop, or undefined. */
+function readState(name) {
+  const path = join(directory, name);
+  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : undefined;
+}
+
+function writeState(name, value) {
+  writeFileSync(join(directory, name), JSON.stringify(value));
+}
+
+/** The windows `hyprctl -j clients` reports. */
+function clients() {
+  return settings.clients ?? [settings.window ?? defaultWindow];
+}
+
+/** The active window: the one last focused, otherwise from control.json. */
+function activeWindow() {
+  const focused = readState('focused.json');
+  if (focused !== undefined) {
+    const window = clients().find((client) => client.address === focused.address);
+    if (window !== undefined) {
+      return window;
+    }
+  }
+  return settings.window ?? defaultWindow;
+}
+
+/**
+ * JSON as hyprctl prints it: four spaces, and a pair of numbers (`at`,
+ * `size`) on one line, `"at": [100, 80],`. Only arrays that JSON.stringify
+ * spread over lines are joined, and a JSON string never holds a line break,
+ * so a title is never changed.
+ */
+function hyprctlJson(value) {
+  const text = JSON.stringify(value, null, 4);
+  return text.replace(/\[\n\s*(-?\d+),\n\s*(-?\d+)\n\s*\]/g, '[$1, $2]');
+}
 
 const defaultMonitors = [
   { id: 0, name: 'STAND-IN-1', x: 0, y: 0, width: 1920, height: 1080, scale: 1, transform: 0 },
@@ -161,8 +222,31 @@ if (program === 'systemctl') {
     process.stdout.write(`${names.length}:${names.join(',')}\n`);
   }
 } else if (program === 'hyprctl' && args[1] === 'activewindow') {
-  // Pretty-printed with four spaces and the address first, as hyprctl does.
-  process.stdout.write(JSON.stringify(settings.window ?? defaultWindow, null, 4));
+  process.stdout.write(hyprctlJson(activeWindow()));
+} else if (program === 'hyprctl' && args[1] === 'clients') {
+  process.stdout.write(hyprctlJson(clients()));
+} else if (program === 'hyprctl' && args[1] === 'cursorpos') {
+  const pointer = readState('pointer.json') ?? { x: 0, y: 0 };
+  process.stdout.write(`{\n    "x": ${pointer.x},\n    "y": ${pointer.y}\n}\n`);
+} else if (program === 'hyprctl' && args[0] === 'dispatch') {
+  const focus = /^hl\.dsp\.focus\(\{ window = "address:(0x[0-9a-f]+)" \}\)$/.exec(args[1]);
+  const move = /^hl\.dsp\.cursor\.move\(\{ x = (-?[0-9]+), y = (-?[0-9]+) \}\)$/.exec(args[1]);
+  if (args.length !== 2 || (!focus && !move)) {
+    process.stdout.write('error: not understood by the stand-in\n');
+  } else {
+    if (focus) {
+      writeState('focused.json', { address: focus[1] });
+    } else {
+      const [dx, dy] = settings.pointerOffset ?? [0, 0];
+      writeState('pointer.json', { x: Number(move[1]) + dx, y: Number(move[2]) + dy });
+    }
+    process.stdout.write(settings.dispatchReply ?? 'ok\n');
+  }
+} else if (program === 'companion-link-pointer' && args[0] === '--check') {
+  process.stdout.write('ok\n');
+} else if (program === 'companion-link-pointer' && args[0] === '--left') {
+  const pointer = readState('pointer.json') ?? { x: 0, y: 0 };
+  appendFileSync(join(directory, 'clicks.txt'), `click ${pointer.x},${pointer.y}\n`);
 } else if (program === 'hyprctl' && args[1] === 'monitors') {
   process.stdout.write(JSON.stringify(settings.monitors ?? defaultMonitors, null, 4));
 } else if (program === 'grim') {
@@ -170,9 +254,16 @@ if (program === 'systemctl') {
   const geometry = /(\d+)x(\d+)$/.exec(args[args.indexOf('-g') + 1]);
   const width = Math.max(1, Math.round(Number(geometry[1]) * scale));
   const height = Math.max(1, Math.round(Number(geometry[2]) * scale));
-  process.stdout.write(png(width, height));
-} else if (program === 'wtype' && args[0] === '-k') {
+  const image = png(width, height);
+  if (settings.largePngAboveScale !== undefined && scale > settings.largePngAboveScale) {
+    process.stdout.write(Buffer.concat([image, Buffer.alloc(5 * 1024 * 1024, 7)]));
+  } else {
+    process.stdout.write(image);
+  }
+} else if (program === 'wtype' && args.length === 2 && args[0] === '-k' && args[1] === 'Return') {
   appendFileSync(join(directory, 'typed.txt'), '⏎');
+} else if (program === 'wtype' && (args[0] === '-k' || args[0] === '-M')) {
+  appendFileSync(join(directory, 'typed.txt'), `[${args.join(' ')}]`);
 } else if (program === 'wtype' && !utf8Locale() && /[^\u0000-\u007f]/.test(args.join(''))) {
   // The real wtype decodes its argument with the C library's locale.
   process.stderr.write('Failed to deencode input argv\n');
