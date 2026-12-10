@@ -671,6 +671,32 @@ test('companion-link: several links, each with its own switches', async (context
   result = await run('home', 'status');
   assert.equal(result.stdout.toString(), 'home: screen\n');
 
+  // Shell options inherited through the environment (noglob) do not keep
+  // `deny all` from reaching a stored link.
+  await run('home', 'allow', 'screen');
+  const noglob = spawn(switchCommand, ['deny', 'all'], {
+    env: {
+      PATH: '/usr/bin:/bin',
+      HOME: device.directory,
+      XDG_RUNTIME_DIR: device.runtime,
+      COMPANION_LINK_KEYS: emptyOfHome,
+      HYPRLAND_INSTANCE_SIGNATURE: standInInstance,
+      SHELLOPTS: 'noglob',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  result = await collect(noglob, '').finished;
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(await readFile(switchFile(device, 'home'), 'utf8'), /^screen off\ninput off\n/);
+
+  // A runtime directory of this user that cannot be searched is not
+  // replaced by another one: the command stops, the entry script refuses.
+  await chmod(device.runtime, 0o600);
+  result = await run('status');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /no runtime directory of this user/);
+  await chmod(device.runtime, 0o700);
+
   // A link only in a comment does not exist.
   result = await run('old', 'allow', 'screen');
   assert.equal(result.status, 1);

@@ -81,6 +81,11 @@
 # (for example the patched one), set PATH in the forced command:
 #   command="PATH=$HOME/wtype:/usr/local/bin:/usr/bin exec $HOME/.local/bin/companion-link-entry"
 
+# Shell options inherited through the environment (SHELLOPTS, BASHOPTS)
+# must not change how this script works: file name expansion on, no
+# noclobber, no errexit, and the expansion options it relies on.
+set +f +C +e
+shopt -u failglob nullglob dotglob extglob nocaseglob nocasematch
 set -u
 umask 077
 export LC_ALL=C
@@ -470,7 +475,9 @@ fi
 
 unset WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS
 
-if [[ -z ${XDG_RUNTIME_DIR-} || ! -d ${XDG_RUNTIME_DIR-} || ! -O ${XDG_RUNTIME_DIR-} || ! -x ${XDG_RUNTIME_DIR-} ]]; then
+# A runtime directory of this user that cannot be searched is not replaced
+# by another one: its switches would be ignored, not refused (below).
+if [[ -z ${XDG_RUNTIME_DIR-} || ! -d ${XDG_RUNTIME_DIR-} || ! -O ${XDG_RUNTIME_DIR-} ]]; then
   XDG_RUNTIME_DIR=/run/user/$(id -u)
 fi
 # Searchable too: otherwise a missing switch file would only mean that it

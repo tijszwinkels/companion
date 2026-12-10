@@ -428,12 +428,21 @@ export class AgentSessions implements InspectableModule {
       if (!file.isFile() || file.size > maximumSettingsBytes) {
         return false;
       }
+      // Read to the end of the file (one read may return less), at most
+      // the bound plus one byte: more means the file grew, and no.
       const buffer = Buffer.alloc(maximumSettingsBytes + 1);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      if (bytesRead > maximumSettingsBytes) {
+      let length = 0;
+      while (length < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+        if (bytesRead === 0) {
+          break;
+        }
+        length += bytesRead;
+      }
+      if (length > maximumSettingsBytes) {
         return false;
       }
-      const settings = parseClaudeToolSettings(JSON.parse(buffer.toString('utf8', 0, bytesRead)));
+      const settings = parseClaudeToolSettings(JSON.parse(buffer.toString('utf8', 0, length)));
       return settings.desktop?.linkedDevice === true;
     } catch {
       return false;

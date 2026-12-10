@@ -268,6 +268,13 @@ test('each tool × the switches: carried out only as far as the device allows', 
   const refusedFocus = await call(byName, 'focus_window', everyTool[2][1]);
   assert.match(refusedFocus.text, /^Not focused: /);
   assert.doesNotMatch(refusedFocus.text, /may have changed/);
+  // A window that is no longer in the list: not focused either.
+  const goneWindow = await call(byName, 'focus_window', {
+    window_address: '0x1234',
+    expected_app: 'stand-in-editor',
+    expected_pid: 4242,
+  });
+  assert.match(goneWindow.text, /^Not focused: Window closed/);
 
   // Both: every tool does its work on the device.
   assert.equal((await rig.switches('allow', 'input', '15m')).status, 0);

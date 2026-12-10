@@ -47,6 +47,11 @@
 # Exit status: 0 done, 64 wrong arguments, 1 anything else (nothing was
 # changed then).
 
+# Shell options inherited through the environment (SHELLOPTS, BASHOPTS)
+# must not change how this script works: file name expansion on, no
+# noclobber, no errexit, and the expansion options it relies on.
+set +f +C +e
+shopt -u failglob nullglob dotglob extglob nocaseglob nocasematch
 set -u
 umask 077
 export LC_ALL=C
@@ -228,7 +233,9 @@ fi
 # /run/user/UID.
 
 runtime=${XDG_RUNTIME_DIR-}
-if [[ -z $runtime || ! -d $runtime || ! -O $runtime || ! -x $runtime ]]; then
+# As in the entry script: a runtime directory of this user that cannot be
+# searched is not replaced by another one (its switches would be missed).
+if [[ -z $runtime || ! -d $runtime || ! -O $runtime ]]; then
   runtime=/run/user/$(id -u)
 fi
 # Searchable too, as the entry script requires: otherwise a missing switch
@@ -249,6 +256,8 @@ if [[ -n $deny_everything && ( -e $permissions || -L $permissions ) ]]; then
     [[ -L $permissions || ! -d $permissions || ! -O $permissions || ! -x $permissions || ! -r $permissions ]]; then
     fail "cannot list the stored switches in $permissions: nothing was changed"
   fi
+  # Pathname expansion is on (set +f above); an empty directory gives the
+  # pattern itself, which the -f test below skips.
   for path in "$permissions"/*; do
     stored=${path##*/}
     if [[ -f $path && $stored =~ $link_name_pattern && " ${targets[*]} " != *" $stored "* ]]; then
