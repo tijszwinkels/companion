@@ -432,19 +432,27 @@ async function linkedFocus(
   toolUseId: string,
   signal: AbortSignal,
 ): Promise<string> {
+  // A failure that certainly focused nothing: any failed call before the
+  // focus request was sent (the window list), or the focus request itself
+  // refused or never sent. Only after a focus request may have left can
+  // focus have changed.
   let focusRefusal: LinkedDesktopCallError | undefined;
+  let focusRequested = false;
   const watchedCall: LinkCall = async (request, callSignal, id) => {
+    const isFocus = request.request === 'focus';
     try {
       return await call(request, callSignal, id);
     } catch (error) {
-      if (
-        request.request === 'focus' &&
-        error instanceof LinkedDesktopCallError &&
-        error.nothingDone
-      ) {
+      const beforeFocus = !focusRequested && !isFocus;
+      const focusNotDone = isFocus && error instanceof LinkedDesktopCallError && error.nothingDone;
+      if (error instanceof LinkedDesktopCallError && (beforeFocus || focusNotDone)) {
         focusRefusal = error;
       }
       throw error;
+    } finally {
+      if (isFocus) {
+        focusRequested = true;
+      }
     }
   };
 

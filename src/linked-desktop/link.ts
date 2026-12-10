@@ -694,7 +694,12 @@ export class DesktopLink extends EventEmitter {
     if (failure !== undefined) {
       // Which request failed: for `key-return` the keystroke may have been
       // made even though its answer was lost (TypingThroughLink says so).
-      failure.request = request.word;
+      // Not when ssh could not even be started (`outcome.failure`): then
+      // nothing left this machine, and the request stays unnamed, as for a
+      // link that was not connected.
+      if (outcome.failure === undefined) {
+        failure.request = request.word;
+      }
 
       // The shared connection could not carry the request (its socket gone,
       // or the link dropped): retire it, so the link reconnects instead of

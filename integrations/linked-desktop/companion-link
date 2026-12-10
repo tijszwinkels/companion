@@ -228,10 +228,12 @@ fi
 # /run/user/UID.
 
 runtime=${XDG_RUNTIME_DIR-}
-if [[ -z $runtime || ! -d $runtime || ! -O $runtime ]]; then
+if [[ -z $runtime || ! -d $runtime || ! -O $runtime || ! -x $runtime ]]; then
   runtime=/run/user/$(id -u)
 fi
-if [[ ! -d $runtime || ! -O $runtime ]]; then
+# Searchable too, as the entry script requires: otherwise a missing switch
+# file would only mean that it cannot be seen.
+if [[ ! -d $runtime || ! -O $runtime || ! -x $runtime ]]; then
   fail "no runtime directory of this user (are you logged in?)"
 fi
 directory=$runtime/companion-link
@@ -240,7 +242,13 @@ permissions=$directory/permissions
 # `deny` without a name also reaches switches stored for links that are no
 # longer in the key file (a server removed during this login), so that none
 # comes back to life when its key line returns.
-if [[ -n $deny_everything && -d $permissions && -O $permissions ]]; then
+if [[ -n $deny_everything && ( -e $permissions || -L $permissions ) ]]; then
+  # The directory must be listable, or stored switches could be missed and
+  # `deny` would report success without reaching them.
+  if [[ -L $directory || ! -d $directory || ! -O $directory || ! -x $directory ]] ||
+    [[ -L $permissions || ! -d $permissions || ! -O $permissions || ! -x $permissions || ! -r $permissions ]]; then
+    fail "cannot list the stored switches in $permissions: nothing was changed"
+  fi
   for path in "$permissions"/*; do
     stored=${path##*/}
     if [[ -f $path && $stored =~ $link_name_pattern && " ${targets[*]} " != *" $stored "* ]]; then
@@ -310,13 +318,22 @@ read_switches() {
   input=${BASH_REMATCH[2]%% *}
   until=${BASH_REMATCH[3]}
 
+  # The stored values as they are, for a `deny` that must keep what it does
+  # not name (see the change loop).
+  stored_screen=$screen
+  stored_input=$input
+  stored_until=$until
+
   if [[ -z $instance ]]; then
     stored_valid=yes
-    stored_screen=$screen
-    stored_input=$input
-    stored_until=$until
     problem="run companion-link in your desktop session to see its switches"
     return
+  fi
+  # A link no longer in the key file (only its switches are stored): its
+  # stored values stay valid for a `deny`, which keeps what it does not
+  # name; for anything else it reads as off below.
+  if [[ -z ${link_keys[$1]+set} ]]; then
+    stored_valid=yes
   fi
   # Another login, or a key that is not this link's key now: off.
   if [[ $stored_instance != "$instance" || $stored_key != "${link_keys[$1]-}" ]]; then
@@ -412,8 +429,9 @@ failed=()
 for link in "${targets[@]}"; do
   read_switches "$link"
   # The login the written switches belong to: this one. Outside the desktop
-  # session (only `deny` gets here) a valid file keeps its own login and the
-  # switch that is not denied. Switches that cannot be told are rewritten
+  # session (only `deny` gets here), and for a link whose key line was
+  # removed (only `deny` can name it), a valid file keeps its own login, its
+  # key and the switch that is not denied. Switches that cannot be told are rewritten
   # from "off": a change only ever starts from the safe state.
   write_instance=${instance:-unknown}
   # The key the switches are for: the link's key now ("none" for a link no

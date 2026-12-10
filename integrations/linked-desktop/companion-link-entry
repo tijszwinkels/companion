@@ -470,10 +470,12 @@ fi
 
 unset WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS
 
-if [[ -z ${XDG_RUNTIME_DIR-} || ! -d ${XDG_RUNTIME_DIR-} || ! -O ${XDG_RUNTIME_DIR-} ]]; then
+if [[ -z ${XDG_RUNTIME_DIR-} || ! -d ${XDG_RUNTIME_DIR-} || ! -O ${XDG_RUNTIME_DIR-} || ! -x ${XDG_RUNTIME_DIR-} ]]; then
   XDG_RUNTIME_DIR=/run/user/$(id -u)
 fi
-if [[ ! -d $XDG_RUNTIME_DIR || ! -O $XDG_RUNTIME_DIR ]]; then
+# Searchable too: otherwise a missing switch file would only mean that it
+# cannot be seen.
+if [[ ! -d $XDG_RUNTIME_DIR || ! -O $XDG_RUNTIME_DIR || ! -x $XDG_RUNTIME_DIR ]]; then
   no_session "no runtime directory of this user"
 fi
 export XDG_RUNTIME_DIR
@@ -646,7 +648,9 @@ check_switch() {
     refuse_switched_off
   fi
   # Whether this server may also look (refusals of acting requests say what
-  # is on the screen only then).
+  # is on the screen only then). Set from this reading every time: the
+  # switch may have changed since the previous check of this request.
+  screen_allowed=''
   if [[ $screen == on ]]; then
     screen_allowed=yes
   fi

@@ -422,6 +422,10 @@ test('each tool × the link: not connected, lost before and during a call', asyn
     assert.equal(result.ok, false, name);
     assert.match(result.text, /the linked device is not connected/, name);
     assert.match(result.text, /Do not retry in a loop/, name);
+    // Nothing was focused, and the agent is told so plainly.
+    if (name === 'focus_window') {
+      assert.match(result.text, /^Not focused: /);
+    }
   }
 
   // Connected, then lost: the same.
@@ -432,6 +436,23 @@ test('each tool × the link: not connected, lost before and during a call', asyn
   await eventually(async () => !listener.link.connected, 30_000, 'the link to drop');
   const lost = await call(byName, 'list_windows', {});
   assert.match(lost.text, /the linked device is not connected/);
+
+  // ssh cannot be started on the server for a request: nothing left this
+  // machine, so an acting call reads "not done", never "unconfirmed".
+  await rig.relay.restore();
+  await eventually(async () => listener.link.connected, 20_000, 'the link to connect again');
+  const { rename } = await import('node:fs/promises');
+  await rename(rig.ssh, rig.ssh + '.away');
+  const unstarted = await call(byName, 'press_keys_active_window', {
+    keys: 'Return',
+    window_address: window,
+  });
+  await rename(rig.ssh + '.away', rig.ssh);
+  assert.equal(unstarted.ok, false);
+  assert.match(unstarted.text, /^Not done: /);
+  assert.doesNotMatch(unstarted.text, /may or may not have happened/);
+  await rig.relay.cut();
+  await eventually(async () => !listener.link.connected, 30_000, 'the link to drop again');
 
   // A silent link (bytes held back): the listener's bound decides, and the
   // agent hears that the device is not connected, not a bare timeout.

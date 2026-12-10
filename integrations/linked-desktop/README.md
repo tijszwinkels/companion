@@ -769,13 +769,14 @@ After each login everything is off again.
 On the device, first the key, then the connection, then the rest:
 
 ```sh
+~/.local/bin/companion-link deny all                     # every stored switch off first
 rm ~/.ssh/companion-link_authorized_keys
 systemctl --user list-units --all --plain --no-legend 'companion-link@*'   # every link's instance
 systemctl --user disable --now companion-link@office.service             # for each of them
 systemctl --user list-units --all --plain --no-legend 'companion-link@*'   # must show none running
 rm ~/.config/systemd/user/companion-link@.service ~/.local/bin/companion-link-entry \
   ~/.local/bin/companion-link ~/.local/bin/companion-link-pointer
-rm -rf "$XDG_RUNTIME_DIR/companion-link/permissions"   # the switches only
+rm -rf "${XDG_RUNTIME_DIR:?run this in your desktop session}/companion-link/permissions"   # the switches only
 systemctl --user daemon-reload
 ```
 

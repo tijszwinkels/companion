@@ -641,6 +641,36 @@ test('companion-link: several links, each with its own switches', async (context
   assert.equal(result.status, 0, result.stderr);
   assert.match(await readFile(switchFile(device, 'home'), 'utf8'), /^screen off\ninput off\n/);
 
+  // The stored switches cannot be listed: `deny all` fails instead of
+  // reporting success without reaching them.
+  await run('home', 'allow', 'screen');
+  const permissions = join(device.runtime, 'companion-link', 'permissions');
+  await chmod(permissions, 0o300);
+  result = await companionLink(device, ['deny', 'all'], join(device.keys, 'missing'));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /cannot list the stored switches/);
+  await chmod(permissions, 0o700);
+  assert.match(await readFile(switchFile(device, 'home'), 'utf8'), /^screen on\n/);
+
+  // A partial `deny` for a link whose key line was removed keeps the other
+  // switch and its key: back with the same key line, it is as before but
+  // for what was denied.
+  await run('home', 'allow', 'input', 'session');
+  result = await companionLink(device, ['home', 'deny', 'input'], withoutOffice);
+  assert.equal(result.status, 0, result.stderr);
+  const emptyOfHome = join(device.keys, 'without-home');
+  await writeFile(
+    emptyOfHome,
+    'restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOffice companion-link:office\n',
+  );
+  // Removed now: only `deny all` can still reach it, and keeps the screen
+  // switch when it denies input.
+  await run('home', 'allow', 'input', 'session');
+  result = await companionLink(device, ['deny', 'input'], emptyOfHome);
+  assert.equal(result.status, 0, result.stderr);
+  result = await run('home', 'status');
+  assert.equal(result.stdout.toString(), 'home: screen\n');
+
   // A link only in a comment does not exist.
   result = await run('old', 'allow', 'screen');
   assert.equal(result.status, 1);

@@ -1,4 +1,5 @@
-import { lstat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, type FileHandle } from 'node:fs/promises';
 import { ConversationUnavailableError } from './resume-error.ts';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -82,7 +83,10 @@ import {
   type PreviousSession,
 } from './types.ts';
 import type { AgentDesktopReply } from '../linked-desktop/agent-service.ts';
-import { claudeToolsFileName, loadClaudeToolSettings } from './claude/parity/settings.ts';
+import { claudeToolsFileName, parseClaudeToolSettings } from './claude/parity/settings.ts';
+
+/** The largest claude-tools.json the listener reads for the linked desktop. */
+const maximumSettingsBytes = 64 * 1024;
 
 /** Serves one call of the agents' desktop tools through the linked desktop's link. */
 export type LinkedDesktopHost = (
@@ -412,17 +416,29 @@ export class AgentSessions implements InspectableModule {
     if (this.linkedDesktopHost === undefined || harness !== 'claude-code') {
       return false;
     }
+    // One open, without following a symbolic link and without waiting (a
+    // pipe would never end), then checks on that open file, and a read of
+    // at most `maximumSettingsBytes` + 1: anything else means no. The file
+    // cannot be swapped between the check and the read.
+    let handle: FileHandle | undefined;
     try {
-      // Only a small regular file is read: anything else (a pipe that
-      // would never end, a huge file) means no, before any read.
-      const file = await lstat(join(this.directory, claudeToolsFileName));
-      if (!file.isFile() || file.size > 64 * 1024) {
+      const path = join(this.directory, claudeToolsFileName);
+      handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const file = await handle.stat();
+      if (!file.isFile() || file.size > maximumSettingsBytes) {
         return false;
       }
-      const settings = await loadClaudeToolSettings(this.directory);
+      const buffer = Buffer.alloc(maximumSettingsBytes + 1);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      if (bytesRead > maximumSettingsBytes) {
+        return false;
+      }
+      const settings = parseClaudeToolSettings(JSON.parse(buffer.toString('utf8', 0, bytesRead)));
       return settings.desktop?.linkedDevice === true;
     } catch {
       return false;
+    } finally {
+      await handle?.close().catch(() => {});
     }
   }
 
